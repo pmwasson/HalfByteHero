@@ -17,6 +17,7 @@
 .proc   main
 
     jsr     initMachine
+    jsr     detectJoystick
 
     lda     #0                  ; level 0 is the title page
     jsr     startLevel
@@ -218,6 +219,7 @@ SND_DEATH           = 5
 SND_CHECKPOINT      = 6
 SND_BUMP            = 7
 SND_LEVEL           = 8
+SND_DRIP            = 9
 
 ;-----------------------------------------------------------------------------
 ; playSound
@@ -305,7 +307,9 @@ done:
 ;
 ; Copy inputState to inputPrev, then read the new held state
 ;   Jump        = button 0 (or open-apple)
-;   Left/right  = joystick X axis, sampled during the last drawScreen
+;   Left/right  = left/right arrow keys (keyDir, see readKeys), plus the
+;                 joystick X axis sampled during the last drawScreen if a
+;                 joystick was found (detectJoystick)
 ;-----------------------------------------------------------------------------
 
 .proc   readInput
@@ -316,15 +320,99 @@ done:
     sta     inputState
 
     lda     BUTTON0
-    bpl     checkStick
+    bpl     keys
     lda     #INPUT_JUMP
     sta     inputState
 
-checkStick:
+keys:
+    jsr     readKeys            ; shortcuts and keyDir
+    lda     inputState
+    ora     keyDir
+    sta     inputState
+
+    bit     joystickFound
+    bpl     done                ; no joystick: ignore the paddle
     ldx     paddleTaps          ; 0 = left, 1 = middle, 2 = right
     lda     inputState
     ora     paddleInput,x
     sta     inputState
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; readKeys
+;
+; Keyboard (called from readInput)
+;   Left/right arrows  set keyDir. The keyboard only reports the last key
+;                      pressed, so keyDir is kept while any key is still
+;                      held (KBDSTRB bit 7) and cleared when all are up.
+;   Return  respawn at the last start (level start or checkpoint), in case
+;           the player gets stuck
+;   Esc     quit to ProDOS
+;   Space   skip to the next level (cheat for testing, remove later)
+;-----------------------------------------------------------------------------
+
+.proc   readKeys
+
+    lda     KBD
+    bmi     newKey
+    bit     KBDSTRB             ; N = any key still held
+    bmi     done                ; keep moving
+    lda     #0                  ; all keys up: stop
+    sta     keyDir
+done:
+    rts
+
+newKey:
+    bit     KBDSTRB             ; clear the strobe
+    cmp     #KEY_LEFT
+    bne     notLeft
+    lda     #INPUT_LEFT
+    sta     keyDir
+    rts
+notLeft:
+    cmp     #KEY_RIGHT
+    bne     notRight
+    lda     #INPUT_RIGHT
+    sta     keyDir
+    rts
+notRight:
+    cmp     #KEY_RETURN
+    bne     notReturn
+    jmp     respawnPlayer       ; tail call
+notReturn:
+    cmp     #KEY_ESC
+    bne     notEsc
+    jmp     quit                ; never returns
+notEsc:
+    cmp     #KEY_SPACE          ; TODO: remove this cheat
+    bne     done
+    jmp     advanceLevel        ; tail call
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; detectJoystick
+;
+; Call once at startup (after initMachine, so a IIgs is at 1MHz)
+; With no joystick plugged in, the paddle 0 timer never ends early and
+; reads 255, which the paddle taps would see as "right". So 255 means no
+; joystick: clear joystickFound and use the keyboard only.
+; (A joystick held fully right at startup also reads 255.)
+;-----------------------------------------------------------------------------
+
+.proc   detectJoystick
+
+    ldx     #0                  ; paddle 0 (joystick X)
+    jsr     PREAD               ; Y = 0..255
+    lda     #$80
+    cpy     #255
+    bne     found
+    lda     #0
+found:
+    sta     joystickFound
     rts
 
 .endproc
@@ -768,6 +856,12 @@ OBJ_HPLAT           = 1         ; horizontal moving platform
 OBJ_VPLAT           = 2         ; vertical moving platform
 OBJ_CHECKPOINT      = 3         ; checkpoint column (new respawn point)
 OBJ_LEDGE           = 4         ; crumbling ledge
+OBJ_DRIP            = 5         ; drip falling from the ceiling
+
+DRIP_WAIT           = 60        ; ticks at the top before falling
+DRIP_FALL           = 2         ; ticks per row falling (power of 2)
+DRIP_STAGGER        = $3F       ; starting timer = (objX * 4) & DRIP_STAGGER
+.assert (DRIP_FALL & (DRIP_FALL - 1)) = 0, error, "DRIP_FALL must be a power of 2"
 
 LEDGE_FLASH         = 4         ; ticks white when first stepped on
 LEDGE_SOLID         = 36        ; then ticks in its own color
@@ -1213,6 +1307,13 @@ bump:                           ; stay in this row at its top edge
 ;       Standing on it makes it flash white, return to its color, flash
 ;       white again and disappear, then reappear later.
 ;
+;   OBJ_DRIP  1 pixel drip falling from the ceiling (see updateDrip)
+;       objX            column
+;       objY            current row
+;       objMin, objMax  top and bottom rows of its path
+;       objColor        color: levelSpikeColor kills, others are harmless
+;       objDir          timer
+;
 ; Objects are drawn into the background buffer, so isSolid and drawScreen
 ; see them with no extra work. Platforms are 1 pixel high strips. They move 1
 ; pixel every PLAT_TICKS ticks, turning around at each end of the path.
@@ -1242,6 +1343,14 @@ loop:
     beq     next                ; OBJ_NONE: empty slot
     cmp     #OBJ_CHECKPOINT
     beq     column
+    cmp     #OBJ_DRIP
+    bne     row
+    lda     objX,x              ; stagger drips by column so they don't
+    asl                         ; all fall together
+    asl
+    and     #DRIP_STAGGER
+    sta     objDir,x
+row:
     lda     objColor,x
     jsr     drawObjRow
     jmp     next
@@ -1574,8 +1683,8 @@ done:
 ; checkObjects
 ;
 ; Call once per tick, after playerUpdate: touches and timers for the
-; objects that react to the player (checkpoints, crumbling ledges, and
-; the ride sound each time a moving platform carrying the player moves)
+; objects that react to the player (checkpoints, crumbling ledges, drips,
+; and the ride sound each time a moving platform carrying the player moves)
 ;-----------------------------------------------------------------------------
 
 .proc   checkObjects
@@ -1596,6 +1705,11 @@ notCheckpoint:
     jsr     updateLedge
     jmp     next
 notLedge:
+    cmp     #OBJ_DRIP
+    bne     notDrip
+    jsr     updateDrip
+    jmp     next
+notDrip:
     cmp     #OBJ_HPLAT
     beq     platform
     cmp     #OBJ_VPLAT
@@ -1613,6 +1727,94 @@ next:
     ldx     objIndex
     jmp     loop
 done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; updateDrip
+;
+; Drip X (= objIndex). objDir is its timer, counting up every tick: it
+; waits at the top (objMin) until DRIP_WAIT, then falls 1 row every
+; DRIP_FALL ticks to the bottom of its path (objMax), then starts over.
+; The drip is a solid pixel in the background, so a spike colored drip
+; kills through playerIsSolid like any spike. The one case that needs
+; checking here is the drip falling into the player: a spike colored
+; drip kills, any other color splashes (back to the top).
+;-----------------------------------------------------------------------------
+
+.proc   updateDrip
+
+    inc     objDir,x
+    lda     objDir,x
+    cmp     #DRIP_WAIT
+    bcc     done                ; waiting at the top
+    and     #DRIP_FALL-1
+    bne     done                ; fall every DRIP_FALL ticks
+
+    lda     objY,x
+    cmp     objMax,x
+    bcs     restart             ; at the bottom of the path
+    clc                         ; falling into the player?
+    adc     #1
+    cmp     playerYHi
+    bne     fall
+    lda     objX,x
+    cmp     playerXHi
+    bne     fall
+    lda     objColor,x
+    cmp     levelSpikeColor
+    bne     restart             ; harmless: splash
+    jmp     onSpikeDeath        ; tail call
+
+fall:
+    lda     levelBgColor
+    jsr     drawObjRow          ; erase
+    inc     objY,x
+    lda     objColor,x
+    jmp     drawObjRow          ; tail call
+done:
+    rts
+
+restart:
+    lda     objX,x              ; don't reappear on top of the player
+    cmp     playerXHi
+    bne     top
+    lda     objMin,x
+    cmp     playerYHi
+    beq     done                ; try again next fall tick
+top:
+    jsr     dripSound
+    lda     levelBgColor
+    jsr     drawObjRow          ; erase
+    lda     objMin,x
+    sta     objY,x
+    lda     #0
+    sta     objDir,x
+    lda     objColor,x
+    jmp     drawObjRow          ; tail call
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; dripSound
+;
+; Play SND_DRIP for drip X (= objIndex) if it is on screen and nothing
+; more important is playing. Returns with X = objIndex
+;-----------------------------------------------------------------------------
+
+.proc   dripSound
+
+    lda     objX,x
+    sec
+    sbc     scrollOffset        ; screen column
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcs     done                ; off screen
+    lda     #SND_DRIP
+    jsr     playSoundIfIdle
+done:
+    ldx     objIndex
     rts
 
 .endproc
@@ -1912,6 +2114,30 @@ start:
 .endproc
 
 ;-----------------------------------------------------------------------------
+; Quit
+;
+;   Exit to ProDos
+;-----------------------------------------------------------------------------
+.proc quit
+
+    sta         LOWSCR          ; page 1
+    sta         TXTSET          ; text mode
+
+    jsr         MLI
+    .byte       CMD_QUIT
+    .word       quit_params
+    brk                         ; QUIT doesn't return; stop here if it fails
+
+quit_params:
+    .byte       4               ; 4 parameters
+    .byte       0               ; 0 is the only quit type
+    .word       0               ; Reserved pointer for future use (what future?)
+    .byte       0               ; Reserved byte for future use (what future?)
+    .word       0               ; Reserved pointer for future use (what future?)
+
+.endproc
+
+;-----------------------------------------------------------------------------
 ; Global Data
 ;-----------------------------------------------------------------------------
 
@@ -1925,6 +2151,8 @@ inputPrev:      .byte   0       ; INPUT_* bits held last tick
 paddleTaps:     .byte   1       ; taps paddle 0 was still running (0..2)
 tapCompare:     .byte   0       ; drawScreen pass for next paddle tap
 paddleInput:    .byte   INPUT_LEFT, 0, INPUT_RIGHT  ; indexed by paddleTaps
+joystickFound:  .byte   $80     ; bit 7 set if a joystick (set by detectJoystick)
+keyDir:         .byte   0       ; INPUT_LEFT / INPUT_RIGHT from the arrow keys
 
 playerXHi:      .byte   20      ; level column 0..127 (drives scrolling)
 playerXLo:      .byte   0       ; subpixel (1/256 cell)
@@ -1949,16 +2177,17 @@ soundPitch:     .byte   0       ; delay count (half period ~5 * n + 30 cycles)
 soundSlide:     .byte   0       ; added to soundPitch every tick (signed)
 
 ; Sound tables, indexed by SND_*
-;                       jump    land    ride    crack   crumble death   checkpoint  bump    level
-soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180
-soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8
-soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20
+;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip
+soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35
+soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6
+soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3
 ; jump: ~2.2KHz rising, land: ~800Hz falling thud, ride: ~520Hz tick each
 ; platform move, crack: ~2.8KHz short (ledge stepped on / about to fall),
 ; crumble: ~1.5KHz falling to ~550Hz (ledge gone), death: ~940Hz falling
 ; to ~520Hz (spikes, crushed), checkpoint: ~1.2KHz rising to ~3.6KHz,
 ; bump: ~640Hz short dull thunk (head hits ceiling), level: ~520Hz
-; rising to ~2.9KHz (fell into the next level)
+; rising to ~2.9KHz (fell into the next level), drip: ~2.5KHz quick
+; rising plip (drip on screen reaches the bottom or splashes)
 SOUND_COUNT = * - soundTicksTable
 .assert soundTicksTable - soundSlideTable = SOUND_COUNT, error, "sound tables differ in length"
 .assert soundSlideTable - soundPitchTable = SOUND_COUNT, error, "sound tables differ in length"
@@ -2086,9 +2315,14 @@ LEVEL_PAGES = (levelDataEnd - levelData) / 256
 .include "level2.asm"
 .endproc
 
+.proc level3Data
+.include "level3.asm"
+.endproc
+
 ; Start page of each stored level, indexed by level number
 levelPage:
     .byte   >level0Data::levelData
     .byte   >level1Data::levelData
     .byte   >level2Data::levelData
+    .byte   >level3Data::levelData
 LEVEL_COUNT = * - levelPage

@@ -59,7 +59,11 @@ APPLE2_PALETTE = [
 #               that it doesn't start on. The shape sets the direction:
 #                 horizontal: a single row on the platform's row, beside it
 #                 vertical:   a rectangle exactly as wide as the platform,
-#                             directly above and/or below it
+#                             directly above and/or below it (platforms
+#                             must be at least 2 wide)
+#                 drip:       a 1 wide vertical path with the drip pixel
+#                             at the top. Use the spike color for poison
+#                             (kills), any other color is harmless
 #
 # Player start: the level must have exactly one lone white (COLOR_WHITE)
 # pixel, i.e. with no white among its 8 neighbors. It becomes background.
@@ -304,6 +308,13 @@ def find_platforms(pix, bg):
             objMax = hi - width + 1
             objects.append(dict(type='OBJ_HPLAT', x=x0, y=y, width=width, color=color,
                                 min=lo, max=objMax, dir=0xFF if x0 == objMax else 1))
+        elif width == 1:
+            # 1 wide vertical path: a drip, which starts at the top
+            if y != lo:
+                raise LevelError(f"drip at ({x0},{y}) must be at the top of its path "
+                                 f"(vertical platforms must be at least 2 wide)")
+            objects.append(dict(type='OBJ_DRIP', x=x0, y=y, width=1, color=color,
+                                min=lo, max=hi, dir=0))
         else:
             objects.append(dict(type='OBJ_VPLAT', x=x0, y=y, width=width, color=color,
                                 min=lo, max=hi, dir=0xFF if y == hi else 1))
