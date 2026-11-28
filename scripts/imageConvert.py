@@ -41,23 +41,33 @@ APPLE2_PALETTE = [
 #-----------------------------------------------------------------------------
 # Level marker colors (chosen to look distinct from the 16 Apple II colors)
 #
-#   MARK_BG     one pixel; the pixel to its left is the background color
-#   MARK_SPIKE  one pixel; the pixel to its left is the spike color. The
-#               marker itself becomes a spike (the spike color), so put it
-#               at the end of a row of spikes
-#   MARK_CHECK  checkpoint: draw a 1 pixel wide column in its color standing
-#               on solid ground, and replace its bottom pixel with this
-#               marker. The bottom pixel is where the player respawns.
-#               (At least 2 pixels high, so the color can be seen above it)
-#   MARK_LEDGE  crumbling ledge: draw a 1 pixel high row in its color and
-#               replace the pixel at one end with this marker. The color is
-#               taken from the pixel next to the marker, and the marker
-#               becomes part of the ledge. At least 2 pixels wide. If both
-#               sides of the marker are colored (e.g. a ledge from wall to
-#               wall), the side that is 1 pixel high is the ledge.
-#   MARK_PATH   moving platform path: fill the pixels the platform sweeps
-#               that it doesn't start on. The shape sets the direction:
+#   MARK        one color for several markers, told apart by the shape of
+#               each 4-connected group (groups must not touch each other):
+#     1 pixel   spike color (exactly one): the pixel to its left is the
+#               spike color. The marker becomes a spike too, so put it at
+#               the end of a row of spikes
+#     2 x 2     background color (exactly one): the pixel to the left of
+#               its top left is the background color. Becomes background
+#     1w x 2h   checkpoint: the bottom 2 pixels of a 1 pixel wide column in
+#               its color (at least 3 high), standing on solid ground. The
+#               bottom pixel is where the player respawns
+#     2w x 1h   crumbling ledge: the 2 pixels at one end of a 1 pixel high
+#               row in its color (at least 3 wide). The color is taken from
+#               the pixel beyond the marker. If both sides of the marker are
+#               colored (e.g. a ledge from wall to wall), the side that is
+#               1 pixel high is the ledge
+#     3x3 ring  switch: the center pixel is the switch color. Becomes a
+#               solid 3x3 block of that color; touching it removes every
+#               pixel and object of that color
+#   MARK_PATH   moving platform path (MARK_PATH2 works the same, so paths
+#   MARK_PATH2  can touch if they alternate colors): fill the pixels the
+#               platform sweeps that it doesn't start on. The shape sets the
+#               direction:
 #                 horizontal: a single row on the platform's row, beside it
+#                             (platforms must be at least 2 wide)
+#                 bullet:     a single pixel at one end of a horizontal
+#                             path; it fires toward the other end. Use the
+#                             spike color to kill, any other color pushes
 #                 vertical:   a rectangle exactly as wide as the platform,
 #                             directly above and/or below it (platforms
 #                             must be at least 2 wide)
@@ -73,9 +83,10 @@ APPLE2_PALETTE = [
 # standing on a spike.
 #
 # A platform is a strip of one color, 1 pixel high, touching its path.
-# Each connected blob of path pixels belongs to one platform (a platform
-# in the middle of its path has a blob on each side), so different
-# platforms' paths must not touch. If a blob could belong to more than one
+# Each connected blob of same colored path pixels belongs to one platform
+# (a platform in the middle of its path has a blob on each side), so
+# different platforms' paths must not touch unless they are different path
+# colors. If a blob could belong to more than one
 # strip (e.g. a path that ends against a wall), the platform is the strip
 # with path on both sides, or else the only strip that is 1 pixel high.
 #
@@ -85,14 +96,12 @@ APPLE2_PALETTE = [
 # (objDir = 1), unless they start at the right/bottom end ($FF).
 #-----------------------------------------------------------------------------
 
-MARK_BG    = (128, 255, 0  )    # chartreuse
-MARK_SPIKE = (0,   128, 128)    # teal
-MARK_CHECK = (192, 0,   0  )    # red
-MARK_PATH  = (0,   255, 255)    # cyan
-MARK_LEDGE = (255, 0,   128)    # rose
+MARK       = (128, 255, 0  )    # chartreuse (palette index 16)
+MARK_PATH  = (0,   255, 255)    # cyan       (palette index 17)
+MARK_PATH2 = (255, 0,   128)    # rose       (palette index 18)
 
-MARKERS = {MARK_BG: 'bg', MARK_SPIKE: 'spike', MARK_CHECK: 'check', MARK_PATH: 'path',
-           MARK_LEDGE: 'ledge'}
+MARKERS = {MARK: 'mark', MARK_PATH: 'path', MARK_PATH2: 'path2'}
+PATH_MARKERS = ('path', 'path2')
 
 COLOR_WHITE = 0xF                # a lone white pixel marks the player start
 
@@ -164,14 +173,6 @@ def read_level(infile):
     return pix
 
 
-def find_marker(pix, marker, name=None):
-    """Position of the single `marker` pixel"""
-    found = [(x, y) for y in range(LEVEL_H) for x in range(LEVEL_W) if pix[y][x] == marker]
-    if len(found) != 1:
-        raise LevelError(f"need exactly one {name or marker} marker pixel, found {len(found)}: {found}")
-    return found[0]
-
-
 def find_start(pix):
     """Position of the single lone white pixel (no white among its 8 neighbors)"""
     def white(x, y):
@@ -185,21 +186,18 @@ def find_start(pix):
     return lone[0]
 
 
-def find_color_marker(pix, marker):
-    """Position of the single `marker` pixel and the color of the pixel left of it"""
-    x, y = find_marker(pix, marker)
-    if x == 0 or not isinstance(pix[y][x - 1], int):
-        raise LevelError(f"{marker} marker at ({x},{y}) needs an Apple II color to its left")
-    return (x, y), pix[y][x - 1]
-
-
 def path_blobs(pix):
-    """4-connected groups of path pixels, each a set of (x, y)"""
+    """4-connected groups of same colored path pixels: (marker, set of (x, y))"""
+    return [(m, blob) for m in PATH_MARKERS for blob in marker_blobs(pix, m)]
+
+
+def marker_blobs(pix, marker):
+    """4-connected groups of `marker` pixels, each a set of (x, y)"""
     seen = set()
     blobs = []
     for y in range(LEVEL_H):
         for x in range(LEVEL_W):
-            if pix[y][x] != 'path' or (x, y) in seen:
+            if pix[y][x] != marker or (x, y) in seen:
                 continue
             blob = set()
             todo = [(x, y)]
@@ -209,7 +207,7 @@ def path_blobs(pix):
                 blob.add((cx, cy))
                 for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
                     if (0 <= nx < LEVEL_W and 0 <= ny < LEVEL_H and (nx, ny) not in seen
-                            and pix[ny][nx] == 'path'):
+                            and pix[ny][nx] == marker):
                         seen.add((nx, ny))
                         todo.append((nx, ny))
             blobs.append(blob)
@@ -225,8 +223,8 @@ def find_platforms(pix, bg):
     def is_color(x, y):
         return 0 <= x < LEVEL_W and 0 <= y < LEVEL_H and isinstance(pix[y][x], int) and pix[y][x] != bg
 
-    def is_path(x, y):
-        return 0 <= x < LEVEL_W and 0 <= y < LEVEL_H and pix[y][x] == 'path'
+    def is_path(x, y, marker):
+        return 0 <= x < LEVEL_W and 0 <= y < LEVEL_H and pix[y][x] == marker
 
     def strip_at(x, y):
         """The run of one color along row y through (x, y): (y, x0, x1, color)"""
@@ -246,7 +244,7 @@ def find_platforms(pix, bg):
 
     platforms = {}  # (orient, strip) -> [pathMin, pathMax]
 
-    for blob in path_blobs(pix):
+    for marker, blob in path_blobs(pix):
         xs = [p[0] for p in blob]
         ys = [p[1] for p in blob]
         bx0, bx1, by0, by1 = min(xs), max(xs), min(ys), max(ys)
@@ -262,13 +260,13 @@ def find_platforms(pix, bg):
                 if is_color(x, by0):
                     strip = strip_at(x, by0)
                     far = strip[1] - 1 if step < 0 else strip[2] + 1
-                    cands.append(('H', strip, is_path(far, by0)))
+                    cands.append(('H', strip, is_path(far, by0, marker)))
         # Vertical: a strip exactly as wide as the blob, above or below
         for y, step in ((by0 - 1, -1), (by1 + 1, 1)):
             if is_color(bx0, y):
                 strip = strip_at(bx0, y)
                 if strip[1] == bx0 and strip[2] == bx1:
-                    enclosed = all(is_path(x, y + step) for x in range(bx0, bx1 + 1))
+                    enclosed = all(is_path(x, y + step, marker) for x in range(bx0, bx1 + 1))
                     cands.append(('V', strip, enclosed))
 
         if not cands:
@@ -304,7 +302,19 @@ def find_platforms(pix, bg):
     objects = []
     for (orient, (y, x0, x1, color)), (lo, hi) in platforms.items():
         width = x1 - x0 + 1
-        if orient == 'H':
+        if orient == 'H' and width == 1:
+            # 1 wide horizontal: a bullet, which starts at one end of its
+            # path and moves to the other (objMin = start, objMax = end)
+            if x0 == lo:
+                start, end = lo, hi
+            elif x0 == hi:
+                start, end = hi, lo
+            else:
+                raise LevelError(f"bullet at ({x0},{y}) must be at one end of its path "
+                                 f"(horizontal platforms must be at least 2 wide)")
+            objects.append(dict(type='OBJ_BULLET', x=x0, y=y, width=1, color=color,
+                                min=start, max=end, dir=0))
+        elif orient == 'H':
             objMax = hi - width + 1
             objects.append(dict(type='OBJ_HPLAT', x=x0, y=y, width=width, color=color,
                                 min=lo, max=objMax, dir=0xFF if x0 == objMax else 1))
@@ -324,12 +334,42 @@ def find_platforms(pix, bg):
 def convert_level(infile, outfile):
     pix = read_level(infile)
 
-    (bgx, bgy), bg = find_color_marker(pix, 'bg')
-    (spx, spy), spike = find_color_marker(pix, 'spike')
+    # Sort the MARK groups by shape
+    spikes, bgs, checks, ledges, switches = [], [], [], [], []
+    for blob in marker_blobs(pix, 'mark'):
+        xs = sorted({p[0] for p in blob})
+        ys = sorted({p[1] for p in blob})
+        w, h = len(xs), len(ys)
+        x, y = xs[0], ys[0]
+        if (w, h) == (3, 3) and len(blob) == 8 and (x + 1, y + 1) not in blob:
+            switches.append((x, y))         # 3x3 ring around the switch color
+            continue
+        if len(blob) != w * h:
+            w = h = 0                       # not a rectangle
+        shape = {(1, 1): spikes, (2, 2): bgs, (1, 2): checks, (2, 1): ledges}.get((w, h))
+        if shape is None:
+            raise LevelError(f"marker at ({x},{y}) is not a known shape (1x1 spike color, "
+                             f"2x2 background color, 1 wide x 2 high checkpoint, 2 wide x "
+                             f"1 high ledge, 3x3 ring switch), or touches another marker")
+        shape.append((x, y))
+    for name, found in (("1 pixel (spike color)", spikes), ("2x2 (background color)", bgs)):
+        if len(found) != 1:
+            raise LevelError(f"need exactly one {name} marker, found {len(found)}: {found}")
+
+    def color_left(x, y, what):
+        if x == 0 or not isinstance(pix[y][x - 1], int):
+            raise LevelError(f"{what} marker at ({x},{y}) needs an Apple II color to its left")
+        return pix[y][x - 1]
+
+    bgx, bgy = bgs[0]
+    bg = color_left(bgx, bgy, "background")
+    spx, spy = spikes[0]
+    spike = color_left(spx, spy, "spike")
     if spike == bg:
         raise LevelError("spike color is the same as the background color")
     startX, startY = find_start(pix)
-    pix[bgy][bgx] = bg
+    for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        pix[bgy + dy][bgx + dx] = bg
     pix[spy][spx] = spike       # the marker is a spike too
     pix[startY][startX] = bg
     if startY + 1 < LEVEL_H and pix[startY + 1][startX] == spike:
@@ -338,11 +378,25 @@ def convert_level(infile, outfile):
 
     objects = []    # dicts with the obj* fields
 
+    # Switches: the 3x3 ring becomes a solid 3x3 block of the switch color
+    for x, y in switches:
+        color = pix[y + 1][x + 1]
+        if not isinstance(color, int) or color == bg:
+            raise LevelError(f"switch at ({x},{y}) needs an Apple II color (not the "
+                             f"background) in its center")
+        for dy in range(3):
+            for dx in range(3):
+                pix[y + dy][x + dx] = color
+        objects.append(dict(type='OBJ_SWITCH', x=x, y=y, width=3, color=color,
+                            min=0, max=0, dir=0))
+
     # Checkpoints (cleared to background before looking for paths)
-    for x, y in [(x, y) for y in range(LEVEL_H) for x in range(LEVEL_W) if pix[y][x] == 'check']:
-        color = pix[y - 1][x] if y > 0 else None
+    for x, y in checks:
+        y += 1                  # base = bottom marker pixel
+        color = pix[y - 2][x] if y > 1 else None
         if not isinstance(color, int) or color == bg:
             raise LevelError(f"checkpoint at ({x},{y}) needs its column color above the marker")
+        pix[y - 1][x] = color   # top marker pixel is part of the column
         below = pix[y + 1][x] if y + 1 < LEVEL_H else bg
         if below in (bg, spike) or not isinstance(below, int):
             raise LevelError(f"checkpoint at ({x},{y}) must stand on solid ground "
@@ -356,12 +410,14 @@ def convert_level(infile, outfile):
                             min=top, max=y, dir=0))
 
     # Crumbling ledges (cleared to background before looking for paths)
-    for x, y in [(x, y) for y in range(LEVEL_H) for x in range(LEVEL_W) if pix[y][x] == 'ledge']:
+    for mx, y in ledges:
         def color_at(cx):
             if 0 <= cx < LEVEL_W and isinstance(pix[y][cx], int) and pix[y][cx] != bg:
                 return pix[y][cx]
             return None
-        sides = [step for step in (-1, 1) if color_at(x + step) is not None]
+        # The marker is mx..mx+1; the ledge continues beyond one end
+        beyond = {-1: mx - 1, 1: mx + 2}
+        sides = [step for step in (-1, 1) if color_at(beyond[step]) is not None]
         if len(sides) == 2:
             # Touching something on both ends (e.g. wall to wall): a ledge is
             # 1 pixel high, so rule out a side whose pixel has the same
@@ -369,17 +425,18 @@ def convert_level(infile, outfile):
             def thick(cx):
                 c = pix[y][cx]
                 return any(0 <= cy < LEVEL_H and pix[cy][cx] == c for cy in (y - 1, y + 1))
-            sides = [step for step in sides if not thick(x + step)]
+            sides = [step for step in sides if not thick(beyond[step])]
         if len(sides) != 1:
-            neighbors = ", ".join(f"({x + s},{y})={pix[y][x + s]}" for s in (-1, 1)
-                                  if 0 <= x + s < LEVEL_W)
-            raise LevelError(f"ledge marker at ({x},{y}): can't tell which side is the ledge "
+            neighbors = ", ".join(f"({cx},{y})={pix[y][cx]}" for cx in beyond.values()
+                                  if 0 <= cx < LEVEL_W)
+            raise LevelError(f"ledge marker at ({mx},{y}): can't tell which side is the ledge "
                              f"(neighbors {neighbors}). The ledge color must be on one side, "
                              f"and if both sides are colored the other side must be thicker "
                              f"than 1 pixel")
         step = sides[0]
-        color = color_at(x + step)
-        end = x + step
+        x = mx if step > 0 else mx + 1          # marker end away from the ledge
+        color = color_at(beyond[step])
+        end = beyond[step]
         while color_at(end + step) == color:
             end += step
         x0, x1 = min(x, end), max(x, end)
@@ -396,9 +453,11 @@ def convert_level(infile, outfile):
     # Platforms and paths become background in the data
     for y in range(LEVEL_H):
         for x in range(LEVEL_W):
-            if pix[y][x] == 'path':
+            if pix[y][x] in PATH_MARKERS:
                 pix[y][x] = bg
     for o in objects:
+        if o['type'] == 'OBJ_SWITCH':
+            continue                    # switches stay in the background
         for x in range(o['x'], o['x'] + o['width']):
             pix[o['y']][x] = bg
 

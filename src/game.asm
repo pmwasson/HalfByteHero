@@ -220,6 +220,8 @@ SND_CHECKPOINT      = 6
 SND_BUMP            = 7
 SND_LEVEL           = 8
 SND_DRIP            = 9
+SND_PEW             = 10
+SND_SWITCH          = 11
 
 ;-----------------------------------------------------------------------------
 ; playSound
@@ -857,6 +859,15 @@ OBJ_VPLAT           = 2         ; vertical moving platform
 OBJ_CHECKPOINT      = 3         ; checkpoint column (new respawn point)
 OBJ_LEDGE           = 4         ; crumbling ledge
 OBJ_DRIP            = 5         ; drip falling from the ceiling
+OBJ_BULLET          = 6         ; bullet fired along a horizontal path
+OBJ_SWITCH          = 7         ; 3x3 switch: removes its color everywhere
+
+BULLET_WAIT         = 120       ; timer value to fire at (see updateBullet)
+BULLET_RANDOM       = $3F       ; after a shot the timer restarts at
+                                ; random & BULLET_RANDOM: waits 57..120 ticks
+BULLET_STEP         = 3         ; ticks per column while moving (20 per sec)
+.assert BULLET_RANDOM < BULLET_WAIT, error, "BULLET_RANDOM must be < BULLET_WAIT"
+.assert BULLET_WAIT + BULLET_STEP < 256, error, "bullet timer must fit in 8 bits"
 
 DRIP_WAIT           = 60        ; ticks at the top before falling
 DRIP_FALL           = 2         ; ticks per row falling (power of 2)
@@ -1314,6 +1325,21 @@ bump:                           ; stay in this row at its top edge
 ;       objColor        color: levelSpikeColor kills, others are harmless
 ;       objDir          timer
 ;
+;   OBJ_BULLET  1 pixel bullet along a horizontal path (see updateBullet)
+;       objX            current column
+;       objY            row
+;       objMin          start column
+;       objMax          end column (left of objMin if it moves left)
+;       objColor        color: levelSpikeColor kills, others push
+;       objDir          timer
+;
+;   OBJ_SWITCH  3x3 solid block (in the level data, not drawn)
+;       objX, objY      top left
+;       objColor        color
+;       Touching it removes every pixel and object of its color,
+;       including itself, and makes its center the respawn point
+;       (see pressSwitch)
+;
 ; Objects are drawn into the background buffer, so isSolid and drawScreen
 ; see them with no extra work. Platforms are 1 pixel high strips. They move 1
 ; pixel every PLAT_TICKS ticks, turning around at each end of the path.
@@ -1343,13 +1369,14 @@ loop:
     beq     next                ; OBJ_NONE: empty slot
     cmp     #OBJ_CHECKPOINT
     beq     column
+    cmp     #OBJ_BULLET
+    bne     notBullet
+    jsr     staggerTimer        ; starts invisible: not drawn
+    jmp     next
+notBullet:
     cmp     #OBJ_DRIP
     bne     row
-    lda     objX,x              ; stagger drips by column so they don't
-    asl                         ; all fall together
-    asl
-    and     #DRIP_STAGGER
-    sta     objDir,x
+    jsr     staggerTimer
 row:
     lda     objColor,x
     jsr     drawObjRow
@@ -1361,6 +1388,24 @@ next:
     ldx     objIndex
     jmp     loop
 done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; staggerTimer
+;
+; Start object X's timer (objDir) at (objX * 4) & DRIP_STAGGER, so drips
+; and bullets don't all go at once. Preserves X
+;-----------------------------------------------------------------------------
+
+.proc   staggerTimer
+
+    lda     objX,x
+    asl
+    asl
+    and     #DRIP_STAGGER
+    sta     objDir,x
     rts
 
 .endproc
@@ -1710,6 +1755,16 @@ notLedge:
     jsr     updateDrip
     jmp     next
 notDrip:
+    cmp     #OBJ_BULLET
+    bne     notBullet
+    jsr     updateBullet
+    jmp     next
+notBullet:
+    cmp     #OBJ_SWITCH
+    bne     notSwitch
+    jsr     touchSwitch
+    jmp     next
+notSwitch:
     cmp     #OBJ_HPLAT
     beq     platform
     cmp     #OBJ_VPLAT
@@ -1797,25 +1852,325 @@ top:
 .endproc
 
 ;-----------------------------------------------------------------------------
-; dripSound
+; updateBullet
 ;
-; Play SND_DRIP for drip X (= objIndex) if it is on screen and nothing
-; more important is playing. Returns with X = objIndex
+; Bullet X (= objIndex). objDir is its timer, counting up every tick:
+;   below BULLET_WAIT   invisible, waiting
+;   reaches BULLET_WAIT appears at objMin (start)
+;   BULLET_WAIT ..      moving: the timer cycles through BULLET_STEP
+;                       values, moving 1 column toward objMax (end) each
+;                       time it wraps back to BULLET_WAIT
+; At the end it disappears and the timer restarts at a random value
+; (random & BULLET_RANDOM), so shots aren't evenly spaced.
+; While visible it is a solid pixel, so a spike colored bullet kills
+; through playerIsSolid. Moving into the player: a spike colored bullet
+; kills, any other color pushes them (crushed if there is no room).
+;-----------------------------------------------------------------------------
+
+.proc   updateBullet
+
+    inc     objDir,x
+    lda     objDir,x
+    cmp     #BULLET_WAIT
+    bcc     done                ; waiting (invisible)
+    bne     moving
+    lda     objMin,x            ; fire: appear at the start
+    sta     objX,x
+    jsr     pewSound
+    jsr     hitPlayer
+    lda     objColor,x
+    jmp     drawObjRow          ; tail call
+
+moving:
+    cmp     #BULLET_WAIT + BULLET_STEP
+    bcc     done                ; not time to move yet
+    lda     #BULLET_WAIT        ; restart the step count
+    sta     objDir,x
+    lda     objX,x
+    cmp     objMax,x
+    beq     finished
+    jsr     bulletStep          ; A = +1 or -1
+    clc
+    adc     objX,x
+    pha
+    lda     levelBgColor
+    jsr     drawObjRow          ; erase
+    pla
+    sta     objX,x
+    jsr     hitPlayer
+    lda     objColor,x
+    jmp     drawObjRow          ; tail call
+
+finished:
+    lda     levelBgColor
+    jsr     drawObjRow          ; erase
+    jsr     random              ; wait again, for a random time
+    and     #BULLET_RANDOM
+    sta     objDir,x
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; pewSound
+;
+; Play SND_PEW for bullet X (= objIndex) if any part of its path is on
+; screen (a long path can start off screen) and nothing more important is
+; playing. The path is lo..hi = the lower and higher of objMin/objMax; it
+; is on screen if lo is on screen, or the screen's left column is in the
+; path. Uses tempZP (lo) and temp2ZP (hi - lo). Returns with X = objIndex
+;-----------------------------------------------------------------------------
+
+.proc   pewSound
+
+    lda     objMin,x            ; lo, hi - lo
+    ldy     objMax,x
+    cmp     objMax,x
+    bcc     ordered             ; objMin < objMax
+    tay                         ; swap so A = lo, Y = hi
+    lda     objMax,x
+ordered:
+    sta     tempZP
+    tya
+    sec
+    sbc     tempZP
+    sta     temp2ZP
+
+    lda     tempZP              ; lo on screen?
+    sec
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcc     play
+    lda     scrollOffset        ; screen's left column inside the path?
+    sec
+    sbc     tempZP
+    and     #LEVEL_WIDTH-1
+    cmp     temp2ZP
+    beq     play
+    bcs     done                ; > hi - lo: off screen
+play:
+    lda     #SND_PEW
+    jsr     playSoundIfIdle
+done:
+    ldx     objIndex
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; random
+;
+; Return a pseudo random byte in A (8 bit Galois LFSR, period 255)
+; Preserves X and Y
+;-----------------------------------------------------------------------------
+
+.proc   random
+
+    lda     randomSeed
+    asl
+    bcc     store
+    eor     #$1D
+store:
+    sta     randomSeed
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; bulletStep
+;
+; A = direction of bullet X: 1 if objMax >= objMin (right), else $FF
+; Preserves X
+;-----------------------------------------------------------------------------
+
+.proc   bulletStep
+
+    lda     objMax,x
+    cmp     objMin,x
+    lda     #1
+    bcs     done
+    lda     #$FF
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; hitPlayer
+;
+; Bullet X (= objIndex) is about to be drawn at objX, objY. If the player
+; is there, kill them (spike color) or push them along (crushed if
+; blocked). Returns with X = objIndex
+;-----------------------------------------------------------------------------
+
+.proc   hitPlayer
+
+    lda     objX,x
+    cmp     playerXHi
+    bne     done
+    lda     objY,x
+    cmp     playerYHi
+    bne     done
+    lda     objColor,x
+    cmp     levelSpikeColor
+    bne     push
+    jsr     onSpikeDeath
+    jmp     done
+push:
+    jsr     bulletStep
+    jsr     movePlayerX
+    bcc     done
+    jsr     onCrushDeath        ; no room to push
+done:
+    ldx     objIndex
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; dripSound / objectSound
+;
+; Play sound A (dripSound: SND_DRIP) for object X (= objIndex) if it is on
+; screen and nothing more important is playing. Returns with X = objIndex
 ;-----------------------------------------------------------------------------
 
 .proc   dripSound
+    lda     #SND_DRIP
+    ; fall through
+.endproc
 
+.proc   objectSound
+
+    pha
     lda     objX,x
     sec
     sbc     scrollOffset        ; screen column
     and     #LEVEL_WIDTH-1
     cmp     #40
+    pla
     bcs     done                ; off screen
-    lda     #SND_DRIP
     jsr     playSoundIfIdle
 done:
     ldx     objIndex
     rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; touchSwitch
+;
+; Switch X (= objIndex) is a solid 3x3 block, so it is touched when the
+; player is in the 5x5 area around it (beside, on top or underneath)
+;-----------------------------------------------------------------------------
+
+.proc   touchSwitch
+
+    lda     playerXHi           ; objX-1 <= playerXHi <= objX+3?
+    sec
+    sbc     objX,x
+    clc
+    adc     #1
+    and     #LEVEL_WIDTH-1
+    cmp     #5
+    bcs     done
+    lda     playerYHi           ; objY-1 <= playerYHi <= objY+3?
+    sec
+    sbc     objY,x
+    clc
+    adc     #1
+    cmp     #5
+    bcs     done
+    jmp     pressSwitch         ; tail call
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; pressSwitch
+;
+; Remove the color of switch X everywhere: every background pixel of that
+; color becomes levelBgColor, and every object of that color (including
+; the switch) becomes OBJ_NONE. Then play SND_SWITCH.
+; It is also a checkpoint: the respawn point becomes the switch's center
+; (empty once pressed, so a respawned player falls from there).
+; Scans the whole background buffer, about 80,000 cycles (~5 frames).
+; Uses mapPtr0/1
+;-----------------------------------------------------------------------------
+
+BACKGROUND_PAGES    = LEVEL_WIDTH * PLAYFIELD_HEIGHT / 2 / 256
+
+.proc   pressSwitch
+
+    ldy     objX,x              ; also a checkpoint at its center (can't be
+    iny                         ; undone, so respawn after it)
+    sty     playerStartX
+    ldy     objY,x
+    iny
+    sty     playerStartY
+
+    lda     objColor,x          ; color to clear, as top and bottom pixel
+    sta     clearTop
+    asl
+    asl
+    asl
+    asl
+    sta     clearBottom
+    lda     levelBgColor        ; background, as top and bottom pixel
+    sta     bgTop
+    asl
+    asl
+    asl
+    asl
+    sta     bgBottom
+
+    lda     #<background
+    sta     mapPtr0
+    lda     #>background
+    sta     mapPtr1
+    ldx     #BACKGROUND_PAGES
+    ldy     #0
+loop:
+    lda     (mapPtr0),y         ; top pixel (low nibble)
+    and     #$0F
+    cmp     clearTop
+    bne     bottom
+    lda     (mapPtr0),y
+    and     #$F0
+    ora     bgTop
+    sta     (mapPtr0),y
+bottom:
+    lda     (mapPtr0),y         ; bottom pixel (high nibble)
+    and     #$F0
+    cmp     clearBottom
+    bne     next
+    lda     (mapPtr0),y
+    and     #$0F
+    ora     bgBottom
+    sta     (mapPtr0),y
+next:
+    iny
+    bne     loop
+    inc     mapPtr1
+    dex
+    bne     loop
+
+    ldx     objCount            ; remove objects of that color
+objLoop:
+    dex
+    bmi     sound
+    lda     objColor,x
+    cmp     clearTop
+    bne     objLoop
+    lda     #OBJ_NONE
+    sta     objType,x
+    jmp     objLoop
+
+sound:
+    lda     #SND_SWITCH
+    jmp     playSound           ; tail call
 
 .endproc
 
@@ -2170,6 +2525,12 @@ playerStartX:   .byte   0       ; respawn column (level start or checkpoint)
 playerStartY:   .byte   0       ; respawn row
 
 currentLevel:   .byte   0       ; stored level that is active (0 = title)
+randomSeed:     .byte   $A5     ; random state (never 0)
+
+clearTop:       .byte   0       ; pressSwitch: color to clear (top pixel)
+clearBottom:    .byte   0       ;   (bottom pixel)
+bgTop:          .byte   0       ; pressSwitch: background (top pixel)
+bgBottom:       .byte   0       ;   (bottom pixel)
 
 soundId:        .byte   0       ; SND_* playing (valid while soundTicks > 0)
 soundTicks:     .byte   0       ; ticks left, 0 = silent
@@ -2177,17 +2538,20 @@ soundPitch:     .byte   0       ; delay count (half period ~5 * n + 30 cycles)
 soundSlide:     .byte   0       ; added to soundPitch every tick (signed)
 
 ; Sound tables, indexed by SND_*
-;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip
-soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35
-soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6
-soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3
+;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch
+soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200
+soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5
+soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36
 ; jump: ~2.2KHz rising, land: ~800Hz falling thud, ride: ~520Hz tick each
 ; platform move, crack: ~2.8KHz short (ledge stepped on / about to fall),
 ; crumble: ~1.5KHz falling to ~550Hz (ledge gone), death: ~940Hz falling
 ; to ~520Hz (spikes, crushed), checkpoint: ~1.2KHz rising to ~3.6KHz,
 ; bump: ~640Hz short dull thunk (head hits ceiling), level: ~520Hz
 ; rising to ~2.9KHz (fell into the next level), drip: ~2.5KHz quick
-; rising plip (drip on screen reaches the bottom or splashes)
+; rising plip (drip on screen reaches the bottom or splashes), pew: ~3.8KHz
+; falling to ~1.7KHz (bullet on screen fires), switch: ~480Hz rising to
+; ~2.7KHz over 0.6 sec (switch pressed, longest and lowest of the rising
+; "good" sounds)
 SOUND_COUNT = * - soundTicksTable
 .assert soundTicksTable - soundSlideTable = SOUND_COUNT, error, "sound tables differ in length"
 .assert soundSlideTable - soundPitchTable = SOUND_COUNT, error, "sound tables differ in length"
@@ -2319,10 +2683,15 @@ LEVEL_PAGES = (levelDataEnd - levelData) / 256
 .include "level3.asm"
 .endproc
 
+.proc level4Data                ; boss level
+.include "boss1.asm"
+.endproc
+
 ; Start page of each stored level, indexed by level number
 levelPage:
     .byte   >level0Data::levelData
     .byte   >level1Data::levelData
     .byte   >level2Data::levelData
     .byte   >level3Data::levelData
+    .byte   >level4Data::levelData
 LEVEL_COUNT = * - levelPage

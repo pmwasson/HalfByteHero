@@ -8,6 +8,7 @@ python3 ..\scripts\imageConvert.py --level ..\images\level0.png level0.png >  ..
 python3 ..\scripts\imageConvert.py --level ..\images\level1.png level1.png >  ..\build\level1.asm  || exit
 python3 ..\scripts\imageConvert.py --level ..\images\level2.png level2.png >  ..\build\level2.asm  || exit
 python3 ..\scripts\imageConvert.py --level ..\images\level3.png level3.png >  ..\build\level3.asm  || exit
+python3 ..\scripts\imageConvert.py --level ..\images\boss1.png boss1.png >  ..\build\boss1.asm  || exit
 
 ::---------------------------------------------------------------------------
 :: Compile code
