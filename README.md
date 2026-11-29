@@ -1,2 +1,152 @@
 # HalfByteHero
-Low res Apple //e platformer
+
+A fast, smooth-scrolling platformer for the Apple II, written in 6502
+assembly and played entirely in **lo-res graphics**: the whole screen is
+40×48 chunky pixels, and you are one of them.
+
+## The story
+
+Meet **Nibble**, a single white pixel: half a byte of screen memory, hence
+the name. His friends have fallen into a vast underground labyrinth, and
+only Nibble is small enough and brave enough to go after them.
+
+To rescue them he'll have to run and jump through hand-drawn caverns full
+of spikes, moving platforms, crumbling ledges, poison drips and bullets,
+dropping deeper and deeper into the labyrinth: fall off the bottom of the
+screen to reach the next level.
+
+> HalfByteHero is a work in progress. Levels, features and controls may
+> change.
+
+## Features
+
+- **Full-screen lo-res at 60 frames per second**, double buffered and synced
+  to the vertical blank for smooth, tear-free scrolling.
+- **Hand-drawn levels**, 128 columns wide and wrapping, drawn pixel by pixel
+  as images.
+- **Real physics for one pixel:** variable-height jumps (hold the button to
+  jump higher), gravity and landing,
+  with moving platforms that carry you, push you and can crush you.
+- **Lots to dodge and use:**
+  - **Spikes:** each level picks its own deadly color.
+  - **Moving platforms:** horizontal and vertical.
+  - **Crumbling ledges:** they flash, crack and fall away after you step on
+    them.
+  - **Drips:** water is harmless, poison kills.
+  - **Bullets:** a flashing warning gives you half a second before each shot.
+  - **Checkpoints:** touch one to set where you respawn.
+  - **Switches:** they make every pixel of one color vanish from the level,
+    opening new paths.
+  - **A boss level** with a locked screen.
+- **Sound effects** on the Apple's one-bit speaker: jumps, landings, cracks,
+  drips, shots, checkpoints and more, played without slowing the game.
+- **Joystick or keyboard:** the joystick is detected automatically, and the
+  arrow keys always work.
+
+## Levels
+
+Six hand-drawn levels:
+
+| Level | |
+| --- | --- |
+| 0 | Title screen (it's playable: fall off the bottom to start) |
+| 1–4 | Main levels |
+| 5 | Boss level |
+
+Falling off the bottom of a level takes you to the next one. Dying (spikes,
+poison, bullets or being crushed) sends you back to the start of the level,
+or to the last checkpoint you touched.
+
+## System requirements
+
+- **Apple IIe**, **Apple IIc** or **Apple IIgs** (64K or more)
+- One 5.25" floppy drive, or any ProDOS-compatible storage
+- Joystick optional
+- The Apple II and II+ are **not supported**: they have no way for the
+  game to sync to the screen
+
+## Controls
+
+| Action | Joystick | Keyboard |
+| --- | --- | --- |
+| Move | Left / right | ← / → arrow keys |
+| Jump (hold for higher) | Button 0 | Open-Apple key |
+| Respawn | | Return |
+| Quit to ProDOS | | Esc |
+
+## Download and play
+
+The ready-to-run disk image is in this repository:
+[`disk/hbh.dsk`](disk/hbh.dsk), a 140K ProDOS disk that boots straight into
+the game.
+
+### On an emulator
+
+Any Apple IIe/IIc/IIgs emulator that runs ProDOS disks will work, for
+example:
+
+- **[AppleWin](https://github.com/AppleWin/AppleWin)** (Windows): choose an
+  Apple //e (enhanced), insert `hbh.dsk` in drive 1 and reboot. The build
+  script launches it this way:
+  `Applewin -d1 hbh.dsk`
+- **Others:** [MAME](https://www.mamedev.org/),
+  [Virtual ][](https://www.virtualii.com/) (macOS) and online emulators
+  such as [Apple2js](https://www.scullinsteel.com/apple2/).
+
+### On real hardware
+
+Get `hbh.dsk` onto your Apple II any of these ways, then boot it:
+
+- **Floppy disk:** write the image to a real 5.25" disk with
+  [ADTPro](https://adtpro.com/) over a serial or audio cable.
+- **Floppy or hard disk emulators:** Floppy Emu, BMOW, CFFA3000,
+  MicroDrive/Turbo and similar devices can boot `.dsk` images directly.
+- **Existing ProDOS volume:** copy the `HBH.SYSTEM` file to it and run it
+  from your program launcher or with `-HBH.SYSTEM` from BASIC.SYSTEM.
+
+## Building from source
+
+The game is built on Windows with these tools:
+
+| Tool | Used for |
+| --- | --- |
+| [cc65](https://cc65.github.io/) (`ca65`, `cl65`) | assembling and linking |
+| [Python 3](https://www.python.org/) with [Pillow](https://python-pillow.org/) | converting the PNG images to assembly |
+| [AppleCommander](https://applecommander.github.io/) (`ac-windows`) | putting the game on the disk image |
+| [AppleWin](https://github.com/AppleWin/AppleWin) (optional) | running it when the build finishes |
+
+With all of them on your `PATH`:
+
+```
+cd src
+build.bat
+```
+
+This converts the images in `images/` to `build/*.asm`, assembles
+`src/game.asm`, writes the disk image to `disk/hbh.dsk` and starts
+AppleWin.
+
+## Making levels
+
+Levels are 128×48 indexed PNG images in `images/`, drawn with the 16
+Apple II lo-res colors plus three marker colors that tell the converter
+where things go: the player start, checkpoints, ledges, switches, and the
+paths of platforms, drips and bullets. `scripts/imageConvert.py --level`
+turns each image into level data, and the comments at the top of that
+script describe every marker. To add a level, draw the PNG, add it to
+`src/build.bat`, and list it in the level table at the end of
+`src/game.asm`.
+
+## Project layout
+
+| Path | Contents |
+| --- | --- |
+| `src/` | game source (`game.asm`), hardware defines, build script, linker config |
+| `images/` | title screen and level PNGs |
+| `scripts/` | image/level converter, jump table generator |
+| `disk/` | the playable disk image and the blank ProDOS template |
+| `build/` | generated files (not in git) |
+
+## License
+
+MIT. See [LICENSE](LICENSE).

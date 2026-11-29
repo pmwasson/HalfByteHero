@@ -5,6 +5,10 @@
 .include "defines.asm"
 .include "macros.asm"
 
+; Debug build: 1 = include the frame time check (checkFrameTime) and the
+; Space next-level cheat, 0 for the release build
+DEBUG               = 1
+
 .segment "CODE"
 .org    $2000
 
@@ -58,7 +62,11 @@ loop:
     jsr     checkObjects
     jsr     updateScrollOffset
     jsr     drawScreen1
+    jsr     drawBulletWarnings
     jsr     drawPlayer
+.if ::DEBUG
+    jsr     drawSpillFlash
+.endif
     jsr     waitVBL
     sta     LOWSCR              ; show page 1
     lda     #$04                ; draw page 2 next
@@ -71,7 +79,11 @@ loop:
     jsr     checkObjects
     jsr     updateScrollOffset
     jsr     drawScreen2
+    jsr     drawBulletWarnings
     jsr     drawPlayer
+.if ::DEBUG
+    jsr     drawSpillFlash
+.endif
     jsr     waitVBL
     sta     HISCR               ; show page 2
     lda     #$00                ; draw page 1 next
@@ -84,12 +96,21 @@ loop:
 ;-----------------------------------------------------------------------------
 ; updateScrollOffset
 ;
-; Scroll so the player (playerXHi) is at screen column PLAYER_SCREEN_X
+; Scroll so the player (playerXHi) is at screen column PLAYER_SCREEN_X,
+; or use the fixed left column levelScroll on a locked level
 ; Sets scrollOffset and returns it in Y for drawScreen1/2
 ;-----------------------------------------------------------------------------
 
 .proc   updateScrollOffset
 
+    ldy     levelScroll         ; locked level ($FF = scroll)?
+    iny
+    beq     scroll
+    dey
+    sty     scrollOffset
+    rts
+
+scroll:
     lda     playerXHi
     sec
     sbc     #PLAYER_SCREEN_X
@@ -162,6 +183,9 @@ done:
 
 .proc   waitVBL
 
+.if ::DEBUG
+    jsr     checkFrameTime
+.endif
     lda     machineType
     beq     iie
     cmp     #MACHINE_IIGS
@@ -192,6 +216,83 @@ iigsBlank:
     jmp     soundTick           ; tail call
 
 .endproc
+
+.if DEBUG
+;-----------------------------------------------------------------------------
+; checkFrameTime (debug build only)
+;
+; Called at the start of waitVBL: detect a frame whose work didn't fit
+; in one frame (we missed a VBL, so the game ran at 30Hz for a frame).
+;   IIe/IIgs: a frame starts at the start of vertical blank, and the
+;             screen copy alone is longer than the blank (~57% of a
+;             frame vs ~27%), so being in blank now means it is the NEXT
+;             frame's blank. (A spill past the next blank, ~1.27 frames,
+;             isn't caught.)
+;   IIc:      the VBL flag is cleared by drawScreen (GCRESET), so it
+;             being set now means a VBL went by during the work.
+; On a spill: count it in missedFrames (watch it in the debugger) and
+; flash a pixel in the top left corner (drawSpillFlash) for
+; SPILL_FLASH frames. Switch presses and level starts are expected
+; spills. Changes A
+;-----------------------------------------------------------------------------
+
+SPILL_FLASH         = 8
+
+.proc   checkFrameTime
+
+    lda     machineType
+    beq     iie
+    cmp     #MACHINE_IIGS
+    beq     iigs
+
+    lda     RDVBLBAR            ; IIc: VBL flag set?
+    bmi     spill
+    rts
+
+iie:
+    lda     RDVBLBAR            ; IIe: bit 7 = 0 in blank
+    bpl     spill
+    rts
+
+iigs:
+    lda     RDVBLBAR            ; IIgs: bit 7 = 1 in blank
+    bmi     spill
+    rts
+
+spill:
+    inc     missedFrames
+    bne     :+
+    dec     missedFrames        ; stop at 255
+:
+    lda     #SPILL_FLASH
+    sta     spillFlash
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; drawSpillFlash (debug build only)
+;
+; While spillFlash is counting down, draw a white pixel at the top left
+; of the screen (screen column 0, row 0). Changes A, X, Y
+;-----------------------------------------------------------------------------
+
+.proc   drawSpillFlash
+
+    lda     spillFlash
+    beq     done
+    dec     spillFlash
+    lda     scrollOffset        ; buffer column at screen column 0
+    ldx     #0
+    jmp     plotWhite           ; tail call
+done:
+    rts
+
+.endproc
+
+missedFrames:   .byte   0       ; frames that didn't fit (stops at 255)
+spillFlash:     .byte   0       ; frames left to flash the spill pixel
+.endif
 
 ;-----------------------------------------------------------------------------
 ; Sound
@@ -353,7 +454,7 @@ done:
 ;   Return  respawn at the last start (level start or checkpoint), in case
 ;           the player gets stuck
 ;   Esc     quit to ProDOS
-;   Space   skip to the next level (cheat for testing, remove later)
+;   Space   skip to the next level (cheat, debug build only)
 ;-----------------------------------------------------------------------------
 
 .proc   readKeys
@@ -389,9 +490,13 @@ notReturn:
     bne     notEsc
     jmp     quit                ; never returns
 notEsc:
-    cmp     #KEY_SPACE          ; TODO: remove this cheat
+.if ::DEBUG
+    cmp     #KEY_SPACE          ; cheat: next level (debug build only)
     bne     done
     jmp     advanceLevel        ; tail call
+.else
+    rts
+.endif
 
 .endproc
 
@@ -630,18 +735,81 @@ done:
 
 
 ;-----------------------------------------------------------------------------
+; drawBulletWarnings
+;
+; Flash a white pixel at the start (objMin) of each bullet that fires
+; within BULLET_WARN ticks (timer objDir in BULLET_WAIT-BULLET_WARN ..
+; BULLET_WAIT-1), on for 4 ticks, off for 4. Drawn on the screen only,
+; so it isn't solid. Uses objIndex
+;-----------------------------------------------------------------------------
+
+.proc   drawBulletWarnings
+
+    ldx     #0
+loop:
+    cpx     objCount
+    bcs     done
+    lda     objType,x
+    cmp     #OBJ_BULLET
+    bne     next
+    lda     objDir,x
+    cmp     #BULLET_WAIT - BULLET_WARN
+    bcc     next                ; still waiting
+    cmp     #BULLET_WAIT
+    bcs     next                ; fired
+    and     #4
+    beq     next                ; flash off
+    stx     objIndex
+    lda     objY,x
+    pha
+    lda     objMin,x
+    tay
+    pla
+    tax
+    tya
+    jsr     plotWhite
+    ldx     objIndex
+next:
+    inx
+    bne     loop
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
 ; drawPlayer
 ;
-; Draw a single pixel at PLAYER_SCREEN_X, playerYHi
+; Draw a single pixel at playerXHi, playerYHi
 ; in COLOR_PLAYER (Y even = top pixel, Y odd = bottom pixel)
+; The screen column is PLAYER_SCREEN_X unless the level is locked
+;
+; plotWhite: the same for any pixel: A = buffer column, X = row (0..47).
+; Not drawn if the column is off screen
 ; Can draw to either page based on screenPage value ($00 or $04)
-; Uses screenPtr0/1 for indexing to screen
+; Uses screenPtr0/1 for indexing to screen, tempZP. Changes A, X, Y
 ;-----------------------------------------------------------------------------
 
 .proc   drawPlayer
 
-    ; Set screenPtr to start of text row (Y/2) on the selected page
-    lda     playerYHi
+    lda     playerXHi
+    ldx     playerYHi
+    ; fall through
+
+.endproc
+
+.proc   plotWhite
+
+    sec                         ; screen column
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcs     done                ; off screen: don't draw
+    tay
+    stx     tempZP              ; row
+
+    ; Set screenPtr to start of text row (row/2) on the selected page
+    txa
     lsr
     tax
     lda     lineOffset,x
@@ -651,9 +819,7 @@ done:
     adc     screenPage
     sta     screenPtr1
 
-    ldy     #PLAYER_SCREEN_X    ; screen scrolls so player is always here
-
-    lda     playerYHi
+    lda     tempZP
     and     #1
     bne     odd
 
@@ -669,6 +835,7 @@ odd:
     lda     (screenPtr0),y
     ora     #COLOR_PLAYER << 4
     sta     (screenPtr0),y
+done:
     rts
 
 .endproc
@@ -866,6 +1033,8 @@ BULLET_WAIT         = 120       ; timer value to fire at (see updateBullet)
 BULLET_RANDOM       = $3F       ; after a shot the timer restarts at
                                 ; random & BULLET_RANDOM: waits 57..120 ticks
 BULLET_STEP         = 3         ; ticks per column while moving (20 per sec)
+BULLET_WARN         = 30        ; flash the start this many ticks before firing
+.assert BULLET_WARN < BULLET_WAIT - BULLET_RANDOM, error, "BULLET_WARN must fit after the shortest random wait"
 .assert BULLET_RANDOM < BULLET_WAIT, error, "BULLET_RANDOM must be < BULLET_WAIT"
 .assert BULLET_WAIT + BULLET_STEP < 256, error, "bullet timer must fit in 8 bits"
 
@@ -1283,7 +1452,7 @@ bump:                           ; stay in this row at its top edge
 ;-----------------------------------------------------------------------------
 ; Level objects
 ;
-; objCount entries in the obj* tables (one table per field, 16 entries
+; objCount entries in the obj* tables (one table per field, 30 entries
 ; each in every level so levels can overlay). objType selects what the
 ; fields mean:
 ;
@@ -2683,7 +2852,11 @@ LEVEL_PAGES = (levelDataEnd - levelData) / 256
 .include "level3.asm"
 .endproc
 
-.proc level4Data                ; boss level
+.proc level4Data
+.include "level4.asm"
+.endproc
+
+.proc level5Data                ; boss level
 .include "boss1.asm"
 .endproc
 
@@ -2694,4 +2867,5 @@ levelPage:
     .byte   >level2Data::levelData
     .byte   >level3Data::levelData
     .byte   >level4Data::levelData
+    .byte   >level5Data::levelData
 LEVEL_COUNT = * - levelPage

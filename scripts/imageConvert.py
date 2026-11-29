@@ -59,6 +59,10 @@ APPLE2_PALETTE = [
 #     3x3 ring  switch: the center pixel is the switch color. Becomes a
 #               solid 3x3 block of that color; touching it removes every
 #               pixel and object of that color
+#     3x3 L     lock the screen (no scrolling): the left column and bottom
+#               row of a 3x3. Its middle column is the screen's center
+#               column (20), so wall in the 40 columns around it. Becomes
+#               background. At most one
 #   MARK_PATH   moving platform path (MARK_PATH2 works the same, so paths
 #   MARK_PATH2  can touch if they alternate colors): fill the pixels the
 #               platform sweeps that it doesn't start on. The shape sets the
@@ -73,7 +77,10 @@ APPLE2_PALETTE = [
 #                             must be at least 2 wide)
 #                 drip:       a 1 wide vertical path with the drip pixel
 #                             at the top. Use the spike color for poison
-#                             (kills), any other color is harmless
+#                             (kills), any other color is harmless.
+#                             Drips (and vertical platforms starting at
+#                             the top) can sit side by side if their path
+#                             colors alternate
 #
 # Player start: the level must have exactly one lone white (COLOR_WHITE)
 # pixel, i.e. with no white among its 8 neighbors. It becomes background.
@@ -106,7 +113,10 @@ PATH_MARKERS = ('path', 'path2')
 COLOR_WHITE = 0xF                # a lone white pixel marks the player start
 
 LEVEL_W, LEVEL_H = 128, 48
-OBJ_TABLE_SIZE = 16                     # entries in each obj* table (fixed)
+OBJ_TABLE_SIZE = 30                     # entries in each obj* table (fixed):
+                                        # 6 header bytes + 8 tables x 30 = 246,
+                                        # leaving 10 of the 256 byte header page
+                                        # free for new level state
 LEVEL_DATA_SIZE = 0x100 + LEVEL_W * LEVEL_H // 2    # header page + background
 
 
@@ -237,9 +247,15 @@ def find_platforms(pix, bg):
         return (y, x0, x1, color)
 
     def thick_strip(strip):
-        """True if any pixel of the strip has its color directly above or below"""
+        """True if any pixel of the strip has its color directly above or below
+        (a pixel with path beside it doesn't count: it is another platform,
+        e.g. stacked bullets)"""
         y, x0, x1, color = strip
-        return any(0 <= cy < LEVEL_H and pix[cy][cx] == color
+
+        def beside_path(cx, cy):
+            return any(0 <= nx < LEVEL_W and pix[cy][nx] in PATH_MARKERS for nx in (cx - 1, cx + 1))
+
+        return any(0 <= cy < LEVEL_H and pix[cy][cx] == color and not beside_path(cx, cy)
                    for cx in range(x0, x1 + 1) for cy in (y - 1, y + 1))
 
     platforms = {}  # (orient, strip) -> [pathMin, pathMax]
@@ -265,6 +281,14 @@ def find_platforms(pix, bg):
         for y, step in ((by0 - 1, -1), (by1 + 1, 1)):
             if is_color(bx0, y):
                 strip = strip_at(bx0, y)
+                if step < 0 and (strip[1], strip[2]) != (bx0, bx1):
+                    # Side by side platforms above alternating path colors
+                    # (e.g. a row of drips): split the strip where the
+                    # other path color is directly below it
+                    other = 'path2' if marker == 'path' else 'path'
+                    split = lambda x: x < strip[1] or x > strip[2] or pix[y + 1][x] == other
+                    if split(bx0 - 1) and split(bx1 + 1):
+                        strip = (y, bx0, bx1, strip[3])
                 if strip[1] == bx0 and strip[2] == bx1:
                     enclosed = all(is_path(x, y + step, marker) for x in range(bx0, bx1 + 1))
                     cands.append(('V', strip, enclosed))
@@ -335,7 +359,7 @@ def convert_level(infile, outfile):
     pix = read_level(infile)
 
     # Sort the MARK groups by shape
-    spikes, bgs, checks, ledges, switches = [], [], [], [], []
+    spikes, bgs, checks, ledges, switches, locks = [], [], [], [], [], []
     for blob in marker_blobs(pix, 'mark'):
         xs = sorted({p[0] for p in blob})
         ys = sorted({p[1] for p in blob})
@@ -344,13 +368,18 @@ def convert_level(infile, outfile):
         if (w, h) == (3, 3) and len(blob) == 8 and (x + 1, y + 1) not in blob:
             switches.append((x, y))         # 3x3 ring around the switch color
             continue
+        if (w, h) == (3, 3) and set(blob) == {(x, y), (x, y + 1), (x, y + 2),
+                                              (x + 1, y + 2), (x + 2, y + 2)}:
+            locks.append((x, y))            # L: lock the screen (no scrolling)
+            continue
         if len(blob) != w * h:
             w = h = 0                       # not a rectangle
         shape = {(1, 1): spikes, (2, 2): bgs, (1, 2): checks, (2, 1): ledges}.get((w, h))
         if shape is None:
             raise LevelError(f"marker at ({x},{y}) is not a known shape (1x1 spike color, "
                              f"2x2 background color, 1 wide x 2 high checkpoint, 2 wide x "
-                             f"1 high ledge, 3x3 ring switch), or touches another marker")
+                             f"1 high ledge, 3x3 ring switch, 3x3 L lock), or touches "
+                             f"another marker")
         shape.append((x, y))
     for name, found in (("1 pixel (spike color)", spikes), ("2x2 (background color)", bgs)):
         if len(found) != 1:
@@ -375,6 +404,21 @@ def convert_level(infile, outfile):
     if startY + 1 < LEVEL_H and pix[startY + 1][startX] == spike:
         raise LevelError(f"player start ({startX},{startY}) is standing on a spike "
                          f"(the player would die on every respawn)")
+
+    # Lock: the L's middle column is screen column 20 (PLAYER_SCREEN_X), so
+    # the screen's left column is fixed at L x + 1 - 20. $FF = scroll
+    scroll = 0xFF
+    if len(locks) > 1:
+        raise LevelError(f"only one L (lock) marker allowed, found {len(locks)}: {locks}")
+    if locks:
+        lx, ly = locks[0]
+        scroll = (lx + 1 - 20) % LEVEL_W
+        if (startX - scroll) % LEVEL_W >= 40:
+            raise LevelError(f"player start ({startX},{startY}) is off the locked screen "
+                             f"(columns {scroll}..{(scroll + 39) % LEVEL_W} for the L at "
+                             f"({lx},{ly}))")
+        for px, py in ((lx, ly), (lx, ly + 1), (lx, ly + 2), (lx + 1, ly + 2), (lx + 2, ly + 2)):
+            pix[py][px] = bg
 
     objects = []    # dicts with the obj* fields
 
@@ -467,10 +511,10 @@ def convert_level(infile, outfile):
     out.putdata([pix[y][x] for y in range(LEVEL_H) for x in range(LEVEL_W)])
     out.save(outfile)
 
-    write_level_asm(infile, bg, spike, startX, startY, objects, pix)
+    write_level_asm(infile, bg, spike, startX, startY, scroll, objects, pix)
 
 
-def write_level_asm(infile, bg, spike, startX, startY, objects, pix):
+def write_level_asm(infile, bg, spike, startX, startY, scroll, objects, pix):
     count = len(objects)
     if count > OBJ_TABLE_SIZE:
         raise LevelError(f"{count} objects, the obj* tables only hold {OBJ_TABLE_SIZE}")
@@ -489,6 +533,7 @@ def write_level_asm(infile, bg, spike, startX, startY, objects, pix):
     print(f"levelSpikeColor:.byte   ${spike:X}")
     print(f"levelStartX:    .byte   {startX}")
     print(f"levelStartY:    .byte   {startY}")
+    print(f"levelScroll:    .byte   ${scroll:02X}         ; $FF = scroll, else locked left column")
     print()
     print(f"objCount:       .byte   {count}")
     print()
