@@ -7,13 +7,16 @@ assembly and played entirely in **lo-res graphics**: the whole screen is
 ## The story
 
 Meet **Nibble**, a single white pixel: half a byte of screen memory, hence
-the name. His friends have fallen into a vast underground labyrinth, and
-only Nibble is small enough and brave enough to go after them.
+the name. One sunny day, while his colorful friends hop happily around,
+the earth opens up beneath them and they tumble into a vast underground
+labyrinth. Only Nibble is small enough and brave enough to go after them.
 
 To rescue them he'll have to run and jump through hand-drawn caverns full
 of spikes, moving platforms, crumbling ledges, poison drips and bullets,
 dropping deeper and deeper into the labyrinth: fall off the bottom of the
-screen to reach the next level.
+screen to reach the next level. Some friends are held by monsters. Free
+one and it takes a shortcut back to safety, while Nibble presses on
+deeper to find the rest.
 
 > HalfByteHero is a work in progress. Levels, features and controls may
 > change.
@@ -37,10 +40,16 @@ screen to reach the next level.
   - **Checkpoints:** touch one to set where you respawn.
   - **Switches:** press one by landing on it or bumping into it. What it
     does depends on the level: on the boss level it makes every pixel of
-    one color vanish, opening a new path.
-  - **A boss level** with a locked screen.
-- **Sound effects** on the Apple's one-bit speaker: jumps, landings, cracks,
-  drips, shots, checkpoints and more, played without slowing the game.
+    one color vanish, breaking open a cage.
+  - **A boss level** on a locked screen, where a slime monster rises out
+    of the ooze, guarding a caged friend.
+- **Little animated scenes:** the title page tells how Nibble's friends
+  fell into the labyrinth, with the camera panning over to watch, and the
+  boss level has an intro and an outro. The controls lock while a scene
+  plays.
+- **Sound and music** on the Apple's one-bit speaker: sound effects for
+  jumps, landings, cracks, drips, shots, checkpoints, bubbling slime and
+  more, plus short tunes, all played without slowing the game.
 - **Joystick or keyboard:** the joystick is detected automatically, and the
   arrow keys always work.
 
@@ -50,9 +59,9 @@ Six hand-drawn levels:
 
 | Level | |
 | --- | --- |
-| 0 | Title screen (it's playable: fall off the bottom to start) |
+| 0 | Title screen. It's playable: walk right to find your friends, watch them fall, then jump into the hole after them to start |
 | 1–4 | Main levels |
-| 5 | Boss level |
+| 5 | Boss level: free your friend from the slime monster |
 
 Falling off the bottom of a level takes you to the next one. Dying (spikes,
 poison, bullets or being crushed) sends you back to the start of the level,
@@ -72,8 +81,10 @@ or to the last checkpoint you touched.
 | --- | --- | --- |
 | Move | Left / right | ← / → arrow keys |
 | Jump (hold for higher) | Button 0 | Open-Apple key |
-| Respawn | | Return |
+| Respawn (if you get stuck) | | Return |
 | Quit to ProDOS | | Esc |
+
+Moving, jumping and Return are ignored while a scene is playing.
 
 ## Download and play
 
@@ -149,12 +160,32 @@ To add a level:
    `defaultEventHandler`, or the level's own event handler if it needs
    special behavior (switches, scenes, music).
 
+### Scenes and animation
+
+Each level can have its own event handler in `src/game.asm`. The game
+posts events to it (level start, falling off, death, checkpoints,
+switches, timers, the player entering a region, tunes and camera moves
+finishing). Handlers build scenes from a small toolkit:
+
+- timers
+- tunes and single notes
+- locking the controls
+- panning the camera
+- actors (colored pixels drawn over the level, like Nibble's friends)
+- copying art onto the level
+
+Animation frames can be drawn as full copies of a level image. Then
+`scripts/imageConvert.py --rect X Y W H --label name` grabs just the
+rectangle that changed, ready to copy into the level when the frame
+plays. The title page's opening hole is made this way, from
+`images/level0_hole1.png` to `level0_hole3.png`.
+
 ## Project layout
 
 | Path | Contents |
 | --- | --- |
 | `src/` | game source (`game.asm`), hardware defines, build script, linker config |
-| `images/` | title screen and level PNGs |
+| `images/` | level PNGs (level 0 is the title page) and the title animation frames |
 | `scripts/` | image/level converter, jump table generator |
 | `disk/` | the playable disk image and the blank ProDOS template |
 | `build/` | generated files (not in git) |

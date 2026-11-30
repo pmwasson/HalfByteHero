@@ -4047,6 +4047,10 @@ BOSS_FRIEND         = 0         ; his friend index
 BOSS_SINK_DELAY     = 36        ; ticks from the switch to sinking (the
                                 ; length of SND_SWITCH)
 BOSS_OUTRO_DELAY    = 60        ; ticks (1 sec) sunk -> tune, tune -> cheer
+BOSS_PLUG_X         = 39        ; light blue pixel in the right wall the
+BOSS_PLUG_Y         = 30        ; switch removes (the friend's way out),
+BOSS_PLUG_COLOR     = 8         ; plugged with brown once he's gone. (The
+                                ; gap at 39,13..15 is walled off behind)
 BOSS_X              = 6         ; boss area: left column (on screen)
 BOSS_SRC_X          = BOSS_X + 64   ; the copy of him (off screen)
 BOSS_WIDTH          = 27        ; columns 6..32
@@ -4118,8 +4122,9 @@ default:
 
 .endproc
 
-; BOSS_FRIEND_TIMER: move the friend until he is gone (ran off: the
-; outro is over, unlock the controls)
+; BOSS_FRIEND_TIMER: move the friend until he is gone (ran off: plug the
+; hole in the right wall he left by, so the player can't follow him off
+; screen, and the outro is over: unlock the controls)
 .proc   bossFriendStep
     jsr     updateFriends
     beq     gone
@@ -4128,6 +4133,10 @@ default:
     ldy     #0
     jmp     startTimer          ; tail call
 gone:
+    ldx     #BOSS_PLUG_X
+    ldy     #BOSS_PLUG_Y
+    lda     #BOSS_PLUG_COLOR
+    jsr     setPixel
     jmp     unlockInput         ; tail call
 .endproc
 

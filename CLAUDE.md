@@ -6,7 +6,10 @@ and converted to assembly data.
 
 Lore (used in README.md): the player is **Nibble**, a white pixel ("he"),
 rescuing his friends who have fallen into an underground labyrinth;
-falling off the bottom of a level goes deeper.
+falling off the bottom of a level goes deeper. A rescued friend takes a
+shortcut to safety (boss1: runs off screen right, then the exit is
+plugged); Nibble keeps going deeper, with more levels and bosses
+planned, so the player must not follow the friend out.
 
 ## Working with the author
 
@@ -369,8 +372,12 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
   blank rows 14–15 above the copy to erase; those must stay blank);
   `BOSS_OUTRO_DELAY`=60; `TUNE_TITLE` (the happy tune; its
   `EVT_TUNE_END` → CHEER phase, while `TUNE_BOSS`'s end = intro unlock);
-  60 more; the friend cheers and runs off; `bossFriendStep` unlocks when
-  he's gone. `bossShow` = the shared copy + bubble. Simulated: each sink
+  60 more; the friend cheers and runs off; when he's gone
+  `bossFriendStep` plugs his exit (39,30) with brown (`setPixel`;
+  `clearColor` had opened the right wall there, and columns 40–63 are
+  empty, so the player could leave off screen and fall off → title) and
+  unlocks. The other light blue wall gap (39,13–15) is walled off
+  behind by columns 34–38. `bossShow` = the shared copy + bubble. Simulated: each sink
   step equals the matching rise step, area blank at the end.
 - **removeObjects** (A = `OBJ_*`): erases every row object of that type
   from the background and sets it to `OBJ_NONE` (not checkpoints).
