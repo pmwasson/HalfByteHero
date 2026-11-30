@@ -6,17 +6,23 @@ from PIL import Image
 #-----------------------------------------------------------------------------
 # Convert a PNG to Apple II low-res data (asm source on stdout)
 #
-#   imageConvert.py input.png output.png
-#       Picture (e.g. title screen): quantized to the 16 colors. The label
-#       is the output file's base name.
-#
-#   imageConvert.py --level input.png output.png
+#   imageConvert.py --level --id N input.png output.png
 #       Level: 128 x 48, every pixel must be an exact Apple II color or one
 #       of the marker colors below. Writes the level data that game.asm
-#       includes (levelBgColor, levelSpikeColor, the obj* tables and
-#       background).
+#       includes (levelBgColor, levelSpikeColor, levelId, the obj* tables
+#       and background). N (0..255) is the level's unique id, which picks
+#       its event handler in game.asm (levelHandlerLo/Hi).
+#       output.png is the converted image (markers replaced) for checking.
 #
-# output.png is the converted image (markers replaced) for checking.
+#   imageConvert.py --rect X Y W H --label name input.png
+#       Art rectangle for copyRect (e.g. a title animation frame drawn as
+#       a copy of the level): the W x H pixels at (X, Y). Y and H must be
+#       even (copyRect copies whole bytes) and every pixel in it must be an
+#       exact Apple II color (no markers). Writes the constants NAME_X,
+#       NAME_Y, NAME_WIDTH, NAME_HEIGHT (name in upper case with _ between
+#       words, e.g. titleHole1 -> TITLE_HOLE1_X) and the label name: H/2
+#       rows of W bytes, each byte = 2 pixel rows (low nibble = top), the
+#       same layout as the background.
 #-----------------------------------------------------------------------------
 
 APPLE2_PALETTE = [
@@ -43,9 +49,10 @@ APPLE2_PALETTE = [
 #
 #   MARK        one color for several markers, told apart by the shape of
 #               each 4-connected group (groups must not touch each other):
-#     1 pixel   spike color (exactly one): the pixel to its left is the
-#               spike color. The marker becomes a spike too, so put it at
-#               the end of a row of spikes
+#     1 pixel   spike color (exactly one lone pixel that isn't a switch
+#               end, see below): the pixel to its left is the spike color.
+#               The marker becomes a spike too, so put it at the end of a
+#               row of spikes
 #     2 x 2     background color (exactly one): the pixel to the left of
 #               its top left is the background color. Becomes background
 #     1w x 2h   checkpoint: the bottom 2 pixels of a 1 pixel wide column in
@@ -56,10 +63,14 @@ APPLE2_PALETTE = [
 #               the pixel beyond the marker. If both sides of the marker are
 #               colored (e.g. a ledge from wall to wall), the side that is
 #               1 pixel high is the ledge
-#     3x3 ring  switch: the center pixel is the switch color. Becomes a
-#               solid 3x3 block of that color; touching it removes every
-#               pixel and object of that color
-#     3x3 L     lock the screen (no scrolling): the left column and bottom
+#     switch    two 1 pixel markers with one pixel of the switch color
+#               between them, in a row (horizontal switch) or a column
+#               (vertical switch). Becomes 3 solid pixels of that color.
+#               Pressing it posts EVT_SWITCH (what it does is up to the
+#               level's event handler). Not white, the background or the
+#               spike color. A lone pixel 2 away from two others is an
+#               error (can't tell which pair is the switch)
+#     3x3 L    lock the screen (no scrolling): the left column and bottom
 #               row of a 3x3. Its middle column is the screen's center
 #               column (20), so wall in the 40 columns around it. Becomes
 #               background. At most one
@@ -114,8 +125,8 @@ COLOR_WHITE = 0xF                # a lone white pixel marks the player start
 
 LEVEL_W, LEVEL_H = 128, 48
 OBJ_TABLE_SIZE = 30                     # entries in each obj* table (fixed):
-                                        # 6 header bytes + 8 tables x 30 = 246,
-                                        # leaving 10 of the 256 byte header page
+                                        # 7 header bytes + 8 tables x 30 = 247,
+                                        # leaving 9 of the 256 byte header page
                                         # free for new level state
 LEVEL_DATA_SIZE = 0x100 + LEVEL_W * LEVEL_H // 2    # header page + background
 
@@ -124,40 +135,66 @@ class LevelError(Exception):
     pass
 
 
-def palette_image(picture=False):
-    pal = list(APPLE2_PALETTE)
-    if picture:
-        pal[0xA] = pal[0x5]     # pictures: grays quantize to gray 1 as before
+def palette_image():
     p_img = Image.new('P', (1, 1))
-    flat = [c for rgb in pal for c in rgb]
+    flat = [c for rgb in APPLE2_PALETTE for c in rgb]
     p_img.putpalette(flat * 16)
     return p_img
 
 
-def convert_picture(infile, outfile):
-    print(";", "--------------------------------------------------------------------")
-    im = Image.open(infile)
-    print(";", infile, im.format, im.size, im.mode)
-    im = im.convert('RGB').quantize(palette=palette_image(picture=True), dither=0)
-    im.save(outfile)
-    print(";", outfile, im.format, im.size, im.mode)
+#-----------------------------------------------------------------------------
+# Art rectangle conversion (--rect)
+#-----------------------------------------------------------------------------
 
-    allData = []
-    for y in range(0, im.size[1], 2):
-        line = []
-        for x in range(im.size[0]):
-            # combine 2 pixel row into 1 byte row
-            evenPixel = hex(im.getpixel((x, y)))
-            oddPixel = hex(im.getpixel((x, y + 1)))
-            byte = "$" + oddPixel[2:] + evenPixel[2:]
-            line.append(byte)
-        allData.append(line)
+def const_name(label):
+    """camelCase label -> UPPER_SNAKE constant prefix (titleHole1 -> TITLE_HOLE1)"""
+    out = ""
+    for i, c in enumerate(label):
+        if c.isupper() and i > 0 and not label[i - 1].isupper():
+            out += "_"
+        out += c.upper()
+    return out
 
-    name = os.path.basename(os.path.splitext(outfile)[0])
-    print("{}:".format(name))
-    for line in allData:
-        print(".byte ", end="")
-        print(*line, sep=",")
+
+def convert_rect(infile, x0, y0, w, h, label):
+    im = Image.open(infile).convert('RGB')
+    iw, ih = im.size
+    if w < 1 or h < 2:
+        raise LevelError(f"rectangle {w} x {h} is too small (at least 1 wide, 2 high)")
+    if y0 % 2 or h % 2:
+        raise LevelError(f"rectangle Y ({y0}) and height ({h}) must be even "
+                         f"(copyRect copies whole bytes of 2 rows)")
+    if x0 < 0 or y0 < 0 or x0 + w > iw or y0 + h > ih:
+        raise LevelError(f"rectangle ({x0},{y0}) {w} x {h} doesn't fit in the "
+                         f"{iw} x {ih} image")
+    lookup = {rgb: i for i, rgb in enumerate(APPLE2_PALETTE)}
+    pix = {}
+    for y in range(y0, y0 + h):
+        for x in range(x0, x0 + w):
+            rgb = im.getpixel((x, y))
+            if rgb not in lookup:
+                what = "a marker" if rgb in MARKERS else "not an Apple II color"
+                raise LevelError(f"pixel ({x},{y}) color {rgb} is {what}")
+            pix[x, y] = lookup[rgb]
+
+    name = const_name(label)
+    print("; " + "-" * 76)
+    print(f"; Art rectangle generated by imageConvert.py --rect from {os.path.basename(infile)}")
+    print("; Don't edit, edit the PNG")
+    print(";")
+    print(f"; ({x0},{y0}) {w} x {h} pixels for copyRect: {h // 2} rows of {w} bytes,")
+    print("; each byte = 2 pixel rows (low nibble = top), like the background")
+    print("; " + "-" * 76)
+    print()
+    print(f"{name}_X = {x0}")
+    print(f"{name}_Y = {y0}")
+    print(f"{name}_WIDTH = {w}")
+    print(f"{name}_HEIGHT = {h}")
+    print()
+    print(f"{label}:")
+    for y in range(y0, y0 + h, 2):
+        row = [pix[x, y] | (pix[x, y + 1] << 4) for x in range(x0, x0 + w)]
+        print("    .byte   " + ",".join(f"${b:02X}" for b in row) + f"    ; rows {y}, {y + 1}")
 
 
 #-----------------------------------------------------------------------------
@@ -355,33 +392,68 @@ def find_platforms(pix, bg):
     return objects
 
 
-def convert_level(infile, outfile):
+def pair_switches(singles):
+    """
+    Split the lone (1 pixel) MARK pixels into switches and the rest.
+    A switch is two lone pixels 2 apart in a row or column (the switch
+    color between them). Returns (switches, rest): switches as
+    (x, y, width, height) of the 3 pixels, rest = the unpaired pixels
+    """
+    lone = set(singles)
+
+    def partners(x, y):
+        return [p for p in ((x - 2, y), (x + 2, y), (x, y - 2), (x, y + 2)) if p in lone]
+
+    switches, rest = [], []
+    for x, y in singles:
+        found = partners(x, y)
+        if len(found) > 1:
+            raise LevelError(f"lone marker at ({x},{y}) is 2 pixels from more than one other "
+                             f"lone marker {found}: can't tell which pair is a switch (a "
+                             f"switch is 2 lone markers with its color between them; move "
+                             f"the spike color marker away from switches)")
+        if not found:
+            rest.append((x, y))
+            continue
+        px, py = found[0]
+        if len(partners(px, py)) != 1:
+            raise LevelError(f"switch marker at ({px},{py}) is 2 pixels from more than one "
+                             f"other lone marker {partners(px, py)}")
+        if (px, py) < (x, y):
+            continue                        # pair already added from its first end
+        if py == y:
+            switches.append((x, y, 3, 1))   # horizontal
+        else:
+            switches.append((x, y, 1, 3))   # vertical
+    return switches, rest
+
+
+def convert_level(infile, outfile, level_id):
     pix = read_level(infile)
 
     # Sort the MARK groups by shape
-    spikes, bgs, checks, ledges, switches, locks = [], [], [], [], [], []
+    singles, bgs, checks, ledges, locks = [], [], [], [], []
     for blob in marker_blobs(pix, 'mark'):
         xs = sorted({p[0] for p in blob})
         ys = sorted({p[1] for p in blob})
         w, h = len(xs), len(ys)
         x, y = xs[0], ys[0]
-        if (w, h) == (3, 3) and len(blob) == 8 and (x + 1, y + 1) not in blob:
-            switches.append((x, y))         # 3x3 ring around the switch color
-            continue
         if (w, h) == (3, 3) and set(blob) == {(x, y), (x, y + 1), (x, y + 2),
                                               (x + 1, y + 2), (x + 2, y + 2)}:
             locks.append((x, y))            # L: lock the screen (no scrolling)
             continue
         if len(blob) != w * h:
             w = h = 0                       # not a rectangle
-        shape = {(1, 1): spikes, (2, 2): bgs, (1, 2): checks, (2, 1): ledges}.get((w, h))
+        shape = {(1, 1): singles, (2, 2): bgs, (1, 2): checks, (2, 1): ledges}.get((w, h))
         if shape is None:
             raise LevelError(f"marker at ({x},{y}) is not a known shape (1x1 spike color, "
                              f"2x2 background color, 1 wide x 2 high checkpoint, 2 wide x "
-                             f"1 high ledge, 3x3 ring switch, 3x3 L lock), or touches "
-                             f"another marker")
+                             f"1 high ledge, 3x3 L lock, or a switch: 2 lone markers with "
+                             f"the switch color between them), or touches another marker")
         shape.append((x, y))
-    for name, found in (("1 pixel (spike color)", spikes), ("2x2 (background color)", bgs)):
+    switches, spikes = pair_switches(singles)
+    for name, found in (("1 pixel (spike color, not part of a switch)", spikes),
+                        ("2x2 (background color)", bgs)):
         if len(found) != 1:
             raise LevelError(f"need exactly one {name} marker, found {len(found)}: {found}")
 
@@ -396,6 +468,23 @@ def convert_level(infile, outfile):
     spike = color_left(spx, spy, "spike")
     if spike == bg:
         raise LevelError("spike color is the same as the background color")
+
+    # Switches: the 3 pixels become the switch color (checked before
+    # find_start, since a white switch center would look like the start)
+    objects = []    # dicts with the obj* fields
+    for x, y, w, h in switches:
+        mx, my = x + w // 2, y + h // 2     # center pixel
+        color = pix[my][mx]
+        if not isinstance(color, int) or color in (bg, spike, COLOR_WHITE):
+            raise LevelError(f"switch at ({x},{y}) needs an Apple II color in its center "
+                             f"({mx},{my}) that isn't the background, the spike color or "
+                             f"white")
+        for dy in range(h):
+            for dx in range(w):
+                pix[y + dy][x + dx] = color
+        objects.append(dict(type='OBJ_SWITCH', x=x, y=y, width=w, color=color,
+                            min=0, max=h, dir=0))
+
     startX, startY = find_start(pix)
     for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
         pix[bgy + dy][bgx + dx] = bg
@@ -419,20 +508,6 @@ def convert_level(infile, outfile):
                              f"({lx},{ly}))")
         for px, py in ((lx, ly), (lx, ly + 1), (lx, ly + 2), (lx + 1, ly + 2), (lx + 2, ly + 2)):
             pix[py][px] = bg
-
-    objects = []    # dicts with the obj* fields
-
-    # Switches: the 3x3 ring becomes a solid 3x3 block of the switch color
-    for x, y in switches:
-        color = pix[y + 1][x + 1]
-        if not isinstance(color, int) or color == bg:
-            raise LevelError(f"switch at ({x},{y}) needs an Apple II color (not the "
-                             f"background) in its center")
-        for dy in range(3):
-            for dx in range(3):
-                pix[y + dy][x + dx] = color
-        objects.append(dict(type='OBJ_SWITCH', x=x, y=y, width=3, color=color,
-                            min=0, max=0, dir=0))
 
     # Checkpoints (cleared to background before looking for paths)
     for x, y in checks:
@@ -511,10 +586,10 @@ def convert_level(infile, outfile):
     out.putdata([pix[y][x] for y in range(LEVEL_H) for x in range(LEVEL_W)])
     out.save(outfile)
 
-    write_level_asm(infile, bg, spike, startX, startY, scroll, objects, pix)
+    write_level_asm(infile, level_id, bg, spike, startX, startY, scroll, objects, pix)
 
 
-def write_level_asm(infile, bg, spike, startX, startY, scroll, objects, pix):
+def write_level_asm(infile, level_id, bg, spike, startX, startY, scroll, objects, pix):
     count = len(objects)
     if count > OBJ_TABLE_SIZE:
         raise LevelError(f"{count} objects, the obj* tables only hold {OBJ_TABLE_SIZE}")
@@ -534,6 +609,7 @@ def write_level_asm(infile, bg, spike, startX, startY, scroll, objects, pix):
     print(f"levelStartX:    .byte   {startX}")
     print(f"levelStartY:    .byte   {startY}")
     print(f"levelScroll:    .byte   ${scroll:02X}         ; $FF = scroll, else locked left column")
+    print(f"levelId:        .byte   {level_id:<12}; unique id, picks the event handler")
     print()
     print(f"objCount:       .byte   {count}")
     print()
@@ -576,17 +652,31 @@ def write_level_asm(infile, bg, spike, startX, startY, scroll, objects, pix):
 def main():
     parser = argparse.ArgumentParser(description="Convert a PNG to Apple II low-res asm data")
     parser.add_argument("--level", action="store_true", help="convert a 128x48 level with markers")
+    parser.add_argument("--id", type=int, help="level's unique id 0..255 (required with --level)")
+    parser.add_argument("--rect", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
+                        help="convert the W x H art rectangle at (X, Y) for copyRect")
+    parser.add_argument("--label", help="label for --rect data (camelCase, e.g. titleHole1)")
     parser.add_argument("infile")
-    parser.add_argument("outfile", help="converted PNG (for checking)")
+    parser.add_argument("outfile", nargs="?", help="converted PNG for checking (--level only)")
     args = parser.parse_args()
 
-    if args.level:
-        try:
-            convert_level(args.infile, args.outfile)
-        except LevelError as e:
-            sys.exit(f"{args.infile}: {e}")
-    else:
-        convert_picture(args.infile, args.outfile)
+    try:
+        if args.level and args.rect:
+            parser.error("use either --level or --rect")
+        elif args.level:
+            if args.id is None or not 0 <= args.id <= 255:
+                parser.error("--level needs --id N (0..255), the level's unique id")
+            if not args.outfile:
+                parser.error("--level needs an output PNG")
+            convert_level(args.infile, args.outfile, args.id)
+        elif args.rect:
+            if not args.label or not args.label.isidentifier():
+                parser.error("--rect needs --label name (an assembler label, e.g. titleHole1)")
+            convert_rect(args.infile, *args.rect, args.label)
+        else:
+            parser.error("use --level or --rect")
+    except LevelError as e:
+        sys.exit(f"{args.infile}: {e}")
 
 
 main()

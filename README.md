@@ -35,8 +35,9 @@ screen to reach the next level.
   - **Drips:** water is harmless, poison kills.
   - **Bullets:** a flashing warning gives you half a second before each shot.
   - **Checkpoints:** touch one to set where you respawn.
-  - **Switches:** they make every pixel of one color vanish from the level,
-    opening new paths.
+  - **Switches:** press one by landing on it or bumping into it. What it
+    does depends on the level: on the boss level it makes every pixel of
+    one color vanish, opening a new path.
   - **A boss level** with a locked screen.
 - **Sound effects** on the Apple's one-bit speaker: jumps, landings, cracks,
   drips, shots, checkpoints and more, played without slowing the game.
@@ -131,11 +132,22 @@ AppleWin.
 Levels are 128×48 indexed PNG images in `images/`, drawn with the 16
 Apple II lo-res colors plus three marker colors that tell the converter
 where things go: the player start, checkpoints, ledges, switches, and the
-paths of platforms, drips and bullets. `scripts/imageConvert.py --level`
-turns each image into level data, and the comments at the top of that
-script describe every marker. To add a level, draw the PNG, add it to
-`src/build.bat`, and list it in the level table at the end of
-`src/game.asm`.
+paths of platforms, drips and bullets. The levels are drawn in
+[Aseprite](https://www.aseprite.org/) with a 19-color palette: the 16
+lo-res colors in Apple order, then the three markers.
+`scripts/imageConvert.py --level` turns each image into level data, and
+the comments at the top of that script describe every marker.
+
+To add a level:
+
+1. Draw the PNG in `images/`.
+2. Add a conversion line for it to `src/build.bat`, with a new unique
+   `--id N`.
+3. In `src/game.asm`, include it in a new `.proc levelNData` and add it
+   to the `levelPage` table (the order there is the play order).
+4. Add an entry for its id to `levelHandlerLo` and `levelHandlerHi`:
+   `defaultEventHandler`, or the level's own event handler if it needs
+   special behavior (switches, scenes, music).
 
 ## Project layout
 

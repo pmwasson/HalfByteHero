@@ -48,8 +48,11 @@ DEBUG               = 1
 ; Draw a full frame on the hidden page, wait for vsync, then show it
 ; and switch to drawing the other page. Loops forever.
 ;
-; Order per page: input, move objects, player update, object touches, scroll to the player,
-; background, then draw the player on top.
+; Order per page: input, move objects, player update, object touches,
+; regions, timers, events, scroll to the player, background, overlays
+; (bullet warnings, actors), then draw the player on top. Events are
+; handled before drawing, so a death, respawn or new level is never drawn
+; half done.
 ;-----------------------------------------------------------------------------
 
 .proc   gameLoop
@@ -60,9 +63,13 @@ loop:
     jsr     moveObjects
     jsr     playerUpdate
     jsr     checkObjects
+    jsr     checkRegions
+    jsr     updateTimers
+    jsr     processEvents
     jsr     updateScrollOffset
     jsr     drawScreen1
     jsr     drawBulletWarnings
+    jsr     drawActors
     jsr     drawPlayer
 .if ::DEBUG
     jsr     drawSpillFlash
@@ -77,9 +84,13 @@ loop:
     jsr     moveObjects
     jsr     playerUpdate
     jsr     checkObjects
+    jsr     checkRegions
+    jsr     updateTimers
+    jsr     processEvents
     jsr     updateScrollOffset
     jsr     drawScreen2
     jsr     drawBulletWarnings
+    jsr     drawActors
     jsr     drawPlayer
 .if ::DEBUG
     jsr     drawSpillFlash
@@ -98,27 +109,119 @@ loop:
 ;
 ; Scroll so the player (playerXHi) is at screen column PLAYER_SCREEN_X,
 ; or use the fixed left column levelScroll on a locked level
+; (followColumn), unless an event handler is moving the camera
+; (panCamera / returnCamera): then step one column every CAMERA_TICKS
+; toward the target, the short way around the level.
+;   CAMERA_PAN     toward cameraTarget, then CAMERA_HOLD there
+;   CAMERA_RETURN  toward followColumn (worked out each step, the player
+;                  may be moving), then CAMERA_FOLLOW again
+; Arriving posts EVT_CAMERA_DONE (X = CAMERA_PAN or CAMERA_RETURN).
 ; Sets scrollOffset and returns it in Y for drawScreen1/2
 ;-----------------------------------------------------------------------------
 
 .proc   updateScrollOffset
 
-    ldy     levelScroll         ; locked level ($FF = scroll)?
-    iny
-    beq     scroll
-    dey
-    sty     scrollOffset
-    rts
-
-scroll:
-    lda     playerXHi
-    sec
-    sbc     #PLAYER_SCREEN_X
-    and     #LEVEL_WIDTH-1      ; wrap around the level
+    lda     cameraMode
+    bne     camera
+    jsr     followColumn        ; CAMERA_FOLLOW
     sta     scrollOffset
     tay
     rts
 
+camera:
+    cmp     #CAMERA_HOLD
+    beq     done
+    dec     cameraTimer
+    bne     done
+    lda     #CAMERA_TICKS
+    sta     cameraTimer
+    lda     cameraMode
+    cmp     #CAMERA_RETURN
+    bne     haveTarget
+    jsr     followColumn
+    sta     cameraTarget
+haveTarget:
+    lda     cameraTarget        ; columns to go to the right (wrapping)
+    sec
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    beq     arrived
+    cmp     #LEVEL_WIDTH/2      ; carry set: shorter to go left
+    lda     scrollOffset        ; (keeps carry)
+    bcs     left
+    adc     #1                  ; (carry clear)
+    bcc     store               ; always
+left:
+    sbc     #1                  ; (carry set)
+store:
+    and     #LEVEL_WIDTH-1
+    sta     scrollOffset
+done:
+    ldy     scrollOffset
+    rts
+
+arrived:
+    ldx     cameraMode          ; X = CAMERA_PAN / CAMERA_RETURN
+    lda     #CAMERA_HOLD
+    cpx     #CAMERA_PAN
+    beq     :+
+    lda     #CAMERA_FOLLOW      ; back on the player
+:
+    sta     cameraMode
+    lda     #EVT_CAMERA_DONE
+    jsr     postEvent
+    ldy     scrollOffset
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; followColumn
+;
+; A = the left column the camera normally shows: levelScroll on a locked
+; level, else playerXHi - PLAYER_SCREEN_X (wrapping)
+;-----------------------------------------------------------------------------
+
+.proc   followColumn
+
+    lda     levelScroll         ; locked level ($FF = scroll)?
+    cmp     #$FF
+    bne     done
+    lda     playerXHi
+    sec
+    sbc     #PLAYER_SCREEN_X
+    and     #LEVEL_WIDTH-1      ; wrap around the level
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; panCamera / returnCamera
+;
+; For event handlers (e.g. a cutscene): panCamera slides the camera to
+; show left column A, one column every CAMERA_TICKS, and holds it there;
+; returnCamera slides it back to the player and follows him again. Each
+; posts EVT_CAMERA_DONE when it arrives. The player isn't drawn while
+; he's off screen. startLevel puts the camera back on the player.
+;-----------------------------------------------------------------------------
+
+.proc   panCamera
+    sta     cameraTarget
+    lda     #CAMERA_PAN
+    bne     startCamera         ; always
+.endproc
+
+.proc   returnCamera
+    lda     #CAMERA_RETURN
+    ; fall through
+.endproc
+
+.proc   startCamera
+    sta     cameraMode
+    lda     #CAMERA_TICKS
+    sta     cameraTimer
+    rts
 .endproc
 
 ;-----------------------------------------------------------------------------
@@ -323,6 +426,9 @@ SND_LEVEL           = 8
 SND_DRIP            = 9
 SND_PEW             = 10
 SND_SWITCH          = 11
+SND_HOP             = 12
+SND_BUBBLE          = 13
+SND_NOTE           = $FF       ; soundId while a playNote note plays (no table row)
 
 ;-----------------------------------------------------------------------------
 ; playSound
@@ -341,6 +447,27 @@ SND_SWITCH          = 11
     sta     soundSlide
     lda     soundTicksTable,x
     sta     soundTicks
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; playNote
+;
+; Start a plain tone (no slide), replacing the current sound:
+; A = pitch (delay count, see above), X = length in ticks.
+; soundId becomes SND_NOTE (its EVT_SOUND_END has X = SND_NOTE)
+; Clobbers A
+;-----------------------------------------------------------------------------
+
+.proc   playNote
+
+    sta     soundPitch
+    stx     soundTicks
+    lda     #0
+    sta     soundSlide
+    lda     #SND_NOTE
+    sta     soundId
     rts
 
 .endproc
@@ -388,18 +515,24 @@ done:
 ;-----------------------------------------------------------------------------
 ; soundTick
 ;
-; Once per frame: count the current sound down and slide its pitch
+; Once per frame: slide the current sound's pitch and count it down.
+; When it runs out, post EVT_SOUND_END (X = its SND_*). A sound replaced
+; by playSound doesn't post one. Clobbers A, X
 ;-----------------------------------------------------------------------------
 
 .proc   soundTick
 
     lda     soundTicks
     beq     done
-    dec     soundTicks
     lda     soundPitch
     clc
     adc     soundSlide
     sta     soundPitch
+    dec     soundTicks
+    bne     done
+    ldx     soundId
+    lda     #EVT_SOUND_END
+    jmp     postEvent           ; tail call
 done:
     rts
 
@@ -413,6 +546,8 @@ done:
 ;   Left/right  = left/right arrow keys (keyDir, see readKeys), plus the
 ;                 joystick X axis sampled during the last drawScreen if a
 ;                 joystick was found (detectJoystick)
+; While the controls are locked (lockInput) the input is still read but
+; inputState is 0, so the player stands still (physics still run)
 ;-----------------------------------------------------------------------------
 
 .proc   readInput
@@ -434,14 +569,44 @@ keys:
     sta     inputState
 
     bit     joystickFound
-    bpl     done                ; no joystick: ignore the paddle
+    bpl     locked              ; no joystick: ignore the paddle
     ldx     paddleTaps          ; 0 = left, 1 = middle, 2 = right
     lda     inputState
     ora     paddleInput,x
     sta     inputState
+locked:
+    bit     inputLocked
+    bpl     done
+    lda     #0                  ; controls locked: nothing held
+    sta     inputState
 done:
     rts
 
+.endproc
+
+;-----------------------------------------------------------------------------
+; lockInput / unlockInput
+;
+; For event handlers (e.g. a boss intro): lock the controls so the player
+; can't move or jump (readInput reports nothing held, Return is ignored;
+; Esc and the debug Space cheat still work). The player is still drawn
+; and still falls, lands, rides platforms and can be pushed or killed.
+; unlockInput makes a jump button held through the lock count as already
+; down, so the player has to press it again to jump. startLevel unlocks.
+;-----------------------------------------------------------------------------
+
+.proc   lockInput
+    lda     #$80
+    sta     inputLocked
+    rts
+.endproc
+
+.proc   unlockInput
+    lda     #0
+    sta     inputLocked
+    lda     #INPUT_JUMP         ; becomes inputPrev at the next readInput,
+    sta     inputState          ; so a held button isn't a new press
+    rts
 .endproc
 
 ;-----------------------------------------------------------------------------
@@ -452,9 +617,11 @@ done:
 ;                      pressed, so keyDir is kept while any key is still
 ;                      held (KBDSTRB bit 7) and cleared when all are up.
 ;   Return  respawn at the last start (level start or checkpoint), in case
-;           the player gets stuck
+;           the player gets stuck: a death with cause DEATH_KEY. Ignored
+;           while the controls are locked
 ;   Esc     quit to ProDOS
-;   Space   skip to the next level (cheat, debug build only)
+;   Space   skip to the next level: posts EVT_LEVEL_END (cheat, debug
+;           build only)
 ;-----------------------------------------------------------------------------
 
 .proc   readKeys
@@ -484,7 +651,10 @@ notLeft:
 notRight:
     cmp     #KEY_RETURN
     bne     notReturn
-    jmp     respawnPlayer       ; tail call
+    bit     inputLocked
+    bmi     done                ; controls locked
+    lda     #DEATH_KEY
+    jmp     killPlayer          ; tail call
 notReturn:
     cmp     #KEY_ESC
     bne     notEsc
@@ -493,7 +663,8 @@ notEsc:
 .if ::DEBUG
     cmp     #KEY_SPACE          ; cheat: next level (debug build only)
     bne     done
-    jmp     advanceLevel        ; tail call
+    lda     #EVT_LEVEL_END
+    jmp     postEvent           ; tail call
 .else
     rts
 .endif
@@ -783,6 +954,7 @@ done:
 ; Draw a single pixel at playerXHi, playerYHi
 ; in COLOR_PLAYER (Y even = top pixel, Y odd = bottom pixel)
 ; The screen column is PLAYER_SCREEN_X unless the level is locked
+; Not drawn while the player is dead or has fallen off (playerActive)
 ;
 ; plotWhite: the same for any pixel: A = buffer column, X = row (0..47).
 ; Not drawn if the column is off screen
@@ -792,6 +964,10 @@ done:
 
 .proc   drawPlayer
 
+    bit     playerActive
+    bmi     draw
+    rts
+draw:
     lda     playerXHi
     ldx     playerYHi
     ; fall through
@@ -834,6 +1010,61 @@ odd:
     ; Odd Y = bottom pixel of the cell = high nibble
     lda     (screenPtr0),y
     ora     #COLOR_PLAYER << 4
+    sta     (screenPtr0),y
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; plotColor
+;
+; Like plotWhite but in any color: draw a pixel in color plotColorValue
+; (0..15) at buffer column A, row X (0..47) on the page being drawn
+; (screen only, not the background). Not drawn if the column is off
+; screen. Uses screenPtr0/1, tempZP. Changes A, X, Y
+;-----------------------------------------------------------------------------
+
+.proc   plotColor
+
+    sec                         ; screen column
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcs     done                ; off screen: don't draw
+    tay
+    stx     tempZP              ; row
+
+    txa                         ; screenPtr = text row (row/2) on the page
+    lsr
+    tax
+    lda     lineOffset,x
+    sta     screenPtr0
+    lda     linePage,x
+    clc
+    adc     screenPage
+    sta     screenPtr1
+
+    lda     tempZP
+    and     #1
+    bne     odd
+
+    lda     (screenPtr0),y      ; even row: top pixel = low nibble
+    and     #$F0
+    ora     plotColorValue
+    sta     (screenPtr0),y
+    rts
+
+odd:
+    lda     plotColorValue      ; odd row: bottom pixel = high nibble
+    asl
+    asl
+    asl
+    asl
+    sta     tempZP
+    lda     (screenPtr0),y
+    and     #$0F
+    ora     tempZP
     sta     (screenPtr0),y
 done:
     rts
@@ -1027,7 +1258,52 @@ OBJ_CHECKPOINT      = 3         ; checkpoint column (new respawn point)
 OBJ_LEDGE           = 4         ; crumbling ledge
 OBJ_DRIP            = 5         ; drip falling from the ceiling
 OBJ_BULLET          = 6         ; bullet fired along a horizontal path
-OBJ_SWITCH          = 7         ; 3x3 switch: removes its color everywhere
+OBJ_SWITCH          = 7         ; 3 pixel switch: posts EVT_SWITCH when pressed
+
+; Events (see postEvent / processEvents). The handler gets the id in A
+; and the parameters in X and Y
+EVT_LEVEL_START     = 0         ; X = levelId (posted by startLevel)
+EVT_LEVEL_END       = 1         ; default: start the next level
+EVT_FALL_OFF        = 2         ; X = player column. Fell off the bottom
+                                ; (player inactive). Default: EVT_LEVEL_END
+EVT_PLAYER_DEATH    = 3         ; X = DEATH_* (player inactive). Default:
+                                ; death sound (not for DEATH_KEY), respawn
+EVT_CHECKPOINT      = 4         ; X = object. Respawn point already moved
+                                ; and the checkpoint erased. Default: sound
+EVT_SWITCH          = 5         ; X = object, Y = SWITCH_*. Default: nothing
+EVT_TIMER           = 6         ; X = timer that reached 0 (see startTimer)
+EVT_SOUND_END       = 7         ; X = SND_* that finished playing
+EVT_TUNE_END        = 8         ; X = TUNE_* that finished (see playTune)
+EVT_REGION          = 9         ; X = region slot the player entered (setRegion)
+EVT_CAMERA_DONE     = 10        ; X = CAMERA_PAN (arrived, holding) or
+                                ; CAMERA_RETURN (back on the player)
+
+CAMERA_FOLLOW       = 0         ; cameraMode: on the player (or levelScroll)
+CAMERA_PAN          = 1         ; sliding to cameraTarget (panCamera)
+CAMERA_HOLD         = 2         ; holding at cameraTarget
+CAMERA_RETURN       = 3         ; sliding back to the player (returnCamera)
+CAMERA_TICKS        = 2         ; ticks per column while sliding
+
+DEATH_SPIKE         = 0         ; EVT_PLAYER_DEATH causes: touched the spike
+                                ; color (spikes, poison drips and bullets
+                                ; that are touched)
+DEATH_CRUSH         = 1         ; pushed with no room (platform, bullet)
+DEATH_DRIP          = 2         ; poison drip fell on the player
+DEATH_BULLET        = 3         ; spike colored bullet moved into the player
+DEATH_KEY           = 4         ; Return pressed (respawn, e.g. when stuck)
+
+SWITCH_TOP          = 0         ; EVT_SWITCH Y: stood, walked or landed on it
+SWITCH_BELOW        = 1         ; head bump from below
+SWITCH_SIDE         = 2         ; walked or jumped into its side
+
+EVENT_QUEUE_SIZE    = 8         ; power of 2, holds EVENT_QUEUE_SIZE-1 events
+TIMER_COUNT         = 4         ; level timers (startTimer)
+TUNE_TIMER          = 0         ; timer used by playTune
+TUNE_GAP            = 4         ; silent ticks between tune notes
+ACTOR_COUNT         = 8         ; overlay pixels (drawActors)
+ACTOR_HIDDEN        = $FF       ; actorColor of an unused actor
+REGION_COUNT        = 2         ; region slots (setRegion)
+.assert (EVENT_QUEUE_SIZE & (EVENT_QUEUE_SIZE - 1)) = 0, error, "EVENT_QUEUE_SIZE must be a power of 2"
 
 BULLET_WAIT         = 120       ; timer value to fire at (see updateBullet)
 BULLET_RANDOM       = $3F       ; after a shot the timer restarts at
@@ -1078,13 +1354,15 @@ TERMINAL_VY         = $0080     ; +0.5 rows/tick
 ;
 ; Place the player at column X, row Y, standing if (X, Y+1) is solid,
 ; otherwise falling from rest (top of a jump arc, no coyote time), e.g.
-; dropping in at the top of a new level
+; dropping in at the top of a new level. Makes the player active again
 ;-----------------------------------------------------------------------------
 
 .proc   playerInit
 
     stx     playerXHi
     sty     playerYHi
+    lda     #$80
+    sta     playerActive
     lda     #0
     sta     playerXLo
     sta     playerYLo
@@ -1115,12 +1393,22 @@ falling:
 ;-----------------------------------------------------------------------------
 ; playerUpdate
 ;
-; Run one game tick
+; Run one game tick (nothing while the player is inactive: dead or fallen
+; off, waiting for the event handler to respawn them or change levels)
 ; Touching a spike (moving into, landing on, standing on or bumping into
-; one) during the tick calls onSpikeDeath at the end
+; one) during the tick kills the player at the end (DEATH_SPIKE)
+; Records this tick's bumps for checkSwitch: bumpSideX/Y (the cell walked
+; into, bumpSideY = $FF if none) and bumpHead
 ;-----------------------------------------------------------------------------
 
 .proc   playerUpdate
+
+    lda     #$FF
+    sta     bumpSideY
+    lda     #0
+    sta     bumpHead
+    bit     playerActive
+    bpl     clear
 
     jsr     playerUpdateVX
     jsr     playerMoveX
@@ -1133,7 +1421,11 @@ falling:
     beq     done
     lda     #0
     sta     playerHitSpike
-    jmp     onSpikeDeath        ; tail call
+    lda     #DEATH_SPIKE        ; (ignored if the player just fell off)
+    jmp     killPlayer          ; tail call
+clear:
+    lda     #0
+    sta     playerHitSpike
 done:
     rts
 
@@ -1212,7 +1504,8 @@ done:
 ;
 ; Add playerVX to 8.8 X. When the column would change, check the new
 ; cell at the current row; if blocked, stop at the edge of the current
-; column. The column wraps around the level.
+; column and record the cell in bumpSideX/Y. The column wraps around the
+; level.
 ; Uses tempZP / temp2ZP for the new X
 ;-----------------------------------------------------------------------------
 
@@ -1248,6 +1541,10 @@ done:
     rts
 
 blocked:
+    lda     temp2ZP             ; the cell walked into (for checkSwitch)
+    sta     bumpSideX
+    lda     playerYHi
+    sta     bumpSideY
     lda     playerVX
     bmi     hitLeft
     lda     #$FF                ; right edge of current column
@@ -1364,7 +1661,8 @@ done:
 ;
 ; While airborne, add this tick's table velocity (or TERMINAL_VY past the end)
 ; to 8.8 Y. When the row would change, check the new cell:
-; below -> land, above -> head bump
+; below -> land, above -> head bump (sets bumpHead). Leaving the bottom
+; of the playfield calls fellOff
 ; Uses tempZP / temp2ZP for the new Y
 ;-----------------------------------------------------------------------------
 
@@ -1405,7 +1703,7 @@ haveVY:
     lda     playerYHi
     cmp     #PLAYFIELD_HEIGHT
     bcc     done
-    jmp     advanceLevel        ; tail call (fell off the bottom)
+    jmp     fellOff             ; tail call (fell off the bottom)
 
     ; Entering the row above
 up:
@@ -1445,6 +1743,8 @@ bump:                           ; stay in this row at its top edge
     lda     playerFlags
     and     #<~FLAG_RISING
     sta     playerFlags
+    lda     #1                  ; for checkSwitch (cell above the player)
+    sta     bumpHead
     jmp     onHeadBump          ; tail call
 
 .endproc
@@ -1476,7 +1776,7 @@ bump:                           ; stay in this row at its top edge
 ;       objMin          top row
 ;       objColor        color (0..15)
 ;       Touching it (beside it or on top, see checkObjects) makes the
-;       base the new respawn point, erases it and calls checkpointReached.
+;       base the new respawn point, erases it and posts EVT_CHECKPOINT.
 ;       Its type is then set to OBJ_NONE.
 ;
 ;   OBJ_LEDGE  crumbling ledge (1 pixel high)
@@ -1502,12 +1802,16 @@ bump:                           ; stay in this row at its top edge
 ;       objColor        color: levelSpikeColor kills, others push
 ;       objDir          timer
 ;
-;   OBJ_SWITCH  3x3 solid block (in the level data, not drawn)
+;   OBJ_SWITCH  3 solid pixels, horizontal or vertical (in the level
+;               data, so it is solid like any background)
 ;       objX, objY      top left
+;       objWidth        3 (horizontal) or 1 (vertical)
+;       objMax          height: 1 (horizontal) or 3 (vertical)
 ;       objColor        color
-;       Touching it removes every pixel and object of its color,
-;       including itself, and makes its center the respawn point
-;       (see pressSwitch)
+;       objMin          0, or 1 while pressed (see checkSwitch)
+;       Standing on it or bumping into it (head or side) posts
+;       EVT_SWITCH; the level's event handler decides what it does
+;       (e.g. clearColor)
 ;
 ; Objects are drawn into the background buffer, so isSolid and drawScreen
 ; see them with no extra work. Platforms are 1 pixel high strips. They move 1
@@ -1522,11 +1826,13 @@ bump:                           ; stay in this row at its top edge
 ;
 ; Draw every object (type not OBJ_NONE) at its starting position in
 ; objColor: checkpoints as a column, everything else as an objWidth strip
+; Also sets each object's objPhase = starting row mod PLAT_TICKS: the
+; tick a platform moves on (see moveObjects)
 ;-----------------------------------------------------------------------------
 
 .proc   initObjects
 
-    lda     #PLAT_TICKS
+    lda     #0
     sta     platTimer
 
     ldx     objCount
@@ -1534,6 +1840,13 @@ loop:
     dex
     bmi     done
     stx     objIndex
+    lda     objY,x              ; phase = starting row mod PLAT_TICKS
+    sec
+mod:
+    sbc     #PLAT_TICKS
+    bcs     mod
+    adc     #PLAT_TICKS
+    sta     objPhase,x
     lda     objType,x
     beq     next                ; OBJ_NONE: empty slot
     cmp     #OBJ_CHECKPOINT
@@ -1583,19 +1896,26 @@ done:
 ; moveObjects
 ;
 ; Call once per tick, before playerUpdate
+; platTimer cycles PLAT_TICKS-1 .. 0; each tick only the platforms whose
+; objPhase equals it move, so every platform moves once per PLAT_TICKS
+; but the drawing is spread over the ticks. Platforms that start in the
+; same row share a phase and stay in step
 ;-----------------------------------------------------------------------------
 
 .proc   moveObjects
 
     dec     platTimer
-    bne     done
-    lda     #PLAT_TICKS
+    bpl     :+
+    lda     #PLAT_TICKS-1
     sta     platTimer
-
+:
     ldx     objCount
 loop:
     dex
     bmi     done
+    lda     objPhase,x
+    cmp     platTimer
+    bne     loop                ; not this platform's tick
     stx     objIndex
     lda     objType,x
     cmp     #OBJ_HPLAT
@@ -1673,6 +1993,8 @@ moveLeft:
 
     ; Push the player if the leading edge moves into their cell
 push:
+    bit     playerActive
+    bpl     draw                ; dead / fell off: nothing to push
     lda     objY,x
     cmp     playerYHi
     bne     draw
@@ -1682,7 +2004,8 @@ push:
     lda     objDir,x
     jsr     movePlayerX
     bcc     draw
-    jsr     onCrushDeath        ; no room to push
+    lda     #DEATH_CRUSH        ; no room to push
+    jsr     killPlayer
 
     ; Erase the trailing pixel, draw the leading pixel
 draw:
@@ -1753,7 +2076,8 @@ move:
     lda     #1
     jsr     movePlayerY
     bcc     downDraw
-    jsr     onCrushDeath        ; no room to push
+    lda     #DEATH_CRUSH        ; no room to push
+    jsr     killPlayer
 downDraw:
     ldx     objIndex
     lda     levelBgColor
@@ -1776,7 +2100,8 @@ moveUp:
     lda     #$FF
     jsr     movePlayerY
     bcc     upDraw
-    jsr     onCrushDeath        ; no room to push
+    lda     #DEATH_CRUSH        ; no room to push
+    jsr     killPlayer
 upDraw:
     ldx     objIndex
     lda     levelBgColor
@@ -1817,11 +2142,14 @@ done:
 ; playerInSpan
 ;
 ; Carry set if the player is in row A and within the width of object X
+; (never while the player is inactive: dead or fallen off)
 ; Preserves X
 ;-----------------------------------------------------------------------------
 
 .proc   playerInSpan
 
+    bit     playerActive
+    bpl     outside
     cmp     playerYHi
     bne     outside
     lda     playerXHi
@@ -1842,24 +2170,49 @@ outside:
 ; drawObjRow
 ;
 ; Draw object X's row (objWidth pixels at objX, objY) in color A
-; Returns with X = objIndex
+; Faster than setPixel per pixel: the row pointer, the nibble mask and
+; the shifted color are worked out once for the row, so each pixel is
+; just a load, mask and store (~36 cycles vs ~95)
+; Returns with X = objIndex, Y = objY
 ;-----------------------------------------------------------------------------
 
 .proc   drawObjRow
 
-    sta     platColor
+    sta     platColor           ; top pixel (even row): low nibble
     lda     objWidth,x
     sta     platPixels
     ldy     objY,x
+    jsr     setMapPtr           ; mapPtr = text row holding row Y
+    tya
+    lsr                         ; carry = odd row
+    lda     #$F0                ; even: keep the bottom pixel
+    bcc     even
+    lda     platColor           ; odd: bottom pixel = high nibble
+    asl
+    asl
+    asl
+    asl
+    sta     platColor
+    lda     #$0F                ; keep the top pixel
+even:
+    sta     platMask
+
     lda     objX,x
-    tax
+    tax                         ; X = column
 loop:
-    lda     platColor
-    jsr     setPixel
+    txa
+    and     #LEVEL_WIDTH-1      ; wrap around the level
+    tay
+    lda     (mapPtr0),y
+    and     platMask
+    ora     platColor
+    sta     (mapPtr0),y
     inx
     dec     platPixels
     bne     loop
+
     ldx     objIndex
+    ldy     objY,x
     rts
 
 .endproc
@@ -1898,7 +2251,9 @@ done:
 ;
 ; Call once per tick, after playerUpdate: touches and timers for the
 ; objects that react to the player (checkpoints, crumbling ledges, drips,
-; and the ride sound each time a moving platform carrying the player moves)
+; bullets, switches, and the ride sound each time a moving platform
+; carrying the player moves). While the controls are locked (a
+; cutscene), drips and bullets wait: they don't move, hit or make sound
 ;-----------------------------------------------------------------------------
 
 .proc   checkObjects
@@ -1921,17 +2276,21 @@ notCheckpoint:
 notLedge:
     cmp     #OBJ_DRIP
     bne     notDrip
+    bit     inputLocked         ; controls locked (a cutscene): wait
+    bmi     next
     jsr     updateDrip
     jmp     next
 notDrip:
     cmp     #OBJ_BULLET
     bne     notBullet
+    bit     inputLocked         ; controls locked (a cutscene): wait
+    bmi     next
     jsr     updateBullet
     jmp     next
 notBullet:
     cmp     #OBJ_SWITCH
     bne     notSwitch
-    jsr     touchSwitch
+    jsr     checkSwitch
     jmp     next
 notSwitch:
     cmp     #OBJ_HPLAT
@@ -1939,8 +2298,8 @@ notSwitch:
     cmp     #OBJ_VPLAT
     bne     next
 platform:
-    lda     platTimer           ; moveObjects just moved the platforms?
-    cmp     #PLAT_TICKS
+    lda     objPhase,x          ; moveObjects just moved this platform?
+    cmp     platTimer
     bne     next
     jsr     checkRider          ; riding: tick in time with the moves
     lda     platRider
@@ -1979,6 +2338,8 @@ done:
     lda     objY,x
     cmp     objMax,x
     bcs     restart             ; at the bottom of the path
+    bit     playerActive        ; (keeps A and carry)
+    bpl     fall                ; dead / fell off: nothing to hit
     clc                         ; falling into the player?
     adc     #1
     cmp     playerYHi
@@ -1989,7 +2350,8 @@ done:
     lda     objColor,x
     cmp     levelSpikeColor
     bne     restart             ; harmless: splash
-    jmp     onSpikeDeath        ; tail call
+    lda     #DEATH_DRIP
+    jmp     killPlayer          ; tail call
 
 fall:
     lda     levelBgColor
@@ -2176,6 +2538,8 @@ done:
 
 .proc   hitPlayer
 
+    bit     playerActive
+    bpl     done                ; dead / fell off: nothing to hit
     lda     objX,x
     cmp     playerXHi
     bne     done
@@ -2185,13 +2549,15 @@ done:
     lda     objColor,x
     cmp     levelSpikeColor
     bne     push
-    jsr     onSpikeDeath
+    lda     #DEATH_BULLET
+    jsr     killPlayer
     jmp     done
 push:
     jsr     bulletStep
     jsr     movePlayerX
     bcc     done
-    jsr     onCrushDeath        ; no room to push
+    lda     #DEATH_CRUSH        ; no room to push
+    jsr     killPlayer
 done:
     ldx     objIndex
     rts
@@ -2228,60 +2594,134 @@ done:
 .endproc
 
 ;-----------------------------------------------------------------------------
-; touchSwitch
+; checkSwitch
 ;
-; Switch X (= objIndex) is a solid 3x3 block, so it is touched when the
-; player is in the 5x5 area around it (beside, on top or underneath)
+; Switch X (= objIndex) is pressed when, this tick, the player:
+;   stands on it (grounded with it below: walking or landing on it too)
+;   bumps their head on it (bumpHead, cell above the player)
+;   walks or jumps into its side (bumpSideX/Y, the cell walked into)
+; Just standing beside or under it doesn't count.
+; A press posts EVT_SWITCH (X = object, Y = SWITCH_*) and sets objMin.
+; While objMin is set, further presses are ignored, so standing on it or
+; pushing against it presses it once. objMin is cleared once the player
+; isn't touching it (none of the 4 cells beside the player is part of
+; it), so stepping off and back on presses it again.
 ;-----------------------------------------------------------------------------
 
-.proc   touchSwitch
+.proc   checkSwitch
 
-    lda     playerXHi           ; objX-1 <= playerXHi <= objX+3?
+    bit     playerActive
+    bpl     done                ; dead / fell off
+
+    bit     playerFlags         ; standing on it?
+    bpl     notTop
+    lda     playerXHi
+    ldy     playerYHi
+    iny
+    jsr     cellInObject
+    lda     #SWITCH_TOP
+    bcs     press
+notTop:
+    lda     bumpHead            ; head bump into it?
+    beq     notBelow
+    lda     playerXHi
+    ldy     playerYHi
+    dey
+    jsr     cellInObject
+    lda     #SWITCH_BELOW
+    bcs     press
+notBelow:
+    ldy     bumpSideY           ; walked into it?
+    cpy     #$FF
+    beq     notPressed
+    lda     bumpSideX
+    jsr     cellInObject
+    lda     #SWITCH_SIDE
+    bcs     press
+
+notPressed:
+    lda     objMin,x
+    beq     done                ; not pressed
+    lda     playerXHi           ; still touching it? (cells beside the player)
+    ldy     playerYHi
+    iny
+    jsr     cellInObject        ; below
+    bcs     done
+    lda     playerXHi
+    dey
+    dey
+    jsr     cellInObject        ; above
+    bcs     done
+    iny
+    lda     playerXHi
+    clc
+    adc     #1
+    jsr     cellInObject        ; right
+    bcs     done
+    lda     playerXHi
+    sec
+    sbc     #1
+    jsr     cellInObject        ; left
+    bcs     done
+    lda     #0                  ; let go: can be pressed again
+    sta     objMin,x
+done:
+    rts
+
+press:
+    ldy     objMin,x
+    bne     done                ; still pressed from before
+    inc     objMin,x
+    tay                         ; Y = SWITCH_*
+    lda     #EVT_SWITCH
+    jmp     postEvent           ; tail call (X = object)
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; cellInObject
+;
+; Carry set if level column A, row Y is inside object X's rectangle:
+; objWidth columns from objX (wrapping) by objMax rows from objY
+; (objMax is the height for switches). Preserves X and Y
+;-----------------------------------------------------------------------------
+
+.proc   cellInObject
+
     sec
     sbc     objX,x
-    clc
-    adc     #1
     and     #LEVEL_WIDTH-1
-    cmp     #5
-    bcs     done
-    lda     playerYHi           ; objY-1 <= playerYHi <= objY+3?
+    cmp     objWidth,x
+    bcs     outside
+    tya
     sec
     sbc     objY,x
+    cmp     objMax,x
+    bcs     outside
+    sec
+    rts
+outside:
     clc
-    adc     #1
-    cmp     #5
-    bcs     done
-    jmp     pressSwitch         ; tail call
-done:
     rts
 
 .endproc
 
 ;-----------------------------------------------------------------------------
-; pressSwitch
+; clearColor
 ;
-; Remove the color of switch X everywhere: every background pixel of that
-; color becomes levelBgColor, and every object of that color (including
-; the switch) becomes OBJ_NONE. Then play SND_SWITCH.
-; It is also a checkpoint: the respawn point becomes the switch's center
-; (empty once pressed, so a respawned player falls from there).
+; For event handlers (e.g. a switch): remove color A everywhere. Every
+; background pixel of that color becomes levelBgColor and every object
+; of that color (including a switch of that color) becomes OBJ_NONE.
+; Can't be undone (until the level restarts).
 ; Scans the whole background buffer, about 80,000 cycles (~5 frames).
-; Uses mapPtr0/1
+; Uses mapPtr0/1. Clobbers A, X, Y
 ;-----------------------------------------------------------------------------
 
 BACKGROUND_PAGES    = LEVEL_WIDTH * PLAYFIELD_HEIGHT / 2 / 256
 
-.proc   pressSwitch
+.proc   clearColor
 
-    ldy     objX,x              ; also a checkpoint at its center (can't be
-    iny                         ; undone, so respawn after it)
-    sty     playerStartX
-    ldy     objY,x
-    iny
-    sty     playerStartY
-
-    lda     objColor,x          ; color to clear, as top and bottom pixel
-    sta     clearTop
+    sta     clearTop            ; color to clear, as top and bottom pixel
     asl
     asl
     asl
@@ -2329,17 +2769,45 @@ next:
     ldx     objCount            ; remove objects of that color
 objLoop:
     dex
-    bmi     sound
+    bmi     done
     lda     objColor,x
     cmp     clearTop
     bne     objLoop
     lda     #OBJ_NONE
     sta     objType,x
     jmp     objLoop
+done:
+    rts
 
-sound:
-    lda     #SND_SWITCH
-    jmp     playSound           ; tail call
+.endproc
+
+;-----------------------------------------------------------------------------
+; removeObjects
+;
+; For event handlers: remove every object of type A (OBJ_*): its row is
+; erased from the background (drawObjRow in levelBgColor) and its type
+; becomes OBJ_NONE. For row objects (drips, platforms, ledges, bullets),
+; not checkpoints (columns). Uses objIndex. Clobbers A, X, Y
+;-----------------------------------------------------------------------------
+
+.proc   removeObjects
+
+    sta     removeType
+    ldx     objCount
+loop:
+    dex
+    bmi     done
+    lda     objType,x
+    cmp     removeType
+    bne     loop
+    stx     objIndex
+    lda     levelBgColor        ; erase (returns X = objIndex)
+    jsr     drawObjRow
+    lda     #OBJ_NONE
+    sta     objType,x
+    jmp     loop
+done:
+    rts
 
 .endproc
 
@@ -2353,6 +2821,8 @@ sound:
 
 .proc   touchCheckpoint
 
+    bit     playerActive
+    bpl     done                ; dead / fell off
     lda     playerXHi           ; within 1 column of objX?
     sec
     sbc     objX,x
@@ -2443,7 +2913,8 @@ reappear:
 ;-----------------------------------------------------------------------------
 ; reachCheckpoint
 ;
-; Make checkpoint X (= objIndex) the respawn point, erase it and remove it
+; Make checkpoint X (= objIndex) the respawn point, erase it and remove it,
+; then post EVT_CHECKPOINT (X = object; its fields are still valid)
 ;-----------------------------------------------------------------------------
 
 .proc   reachCheckpoint
@@ -2456,7 +2927,8 @@ reappear:
     jsr     drawObjColumn       ; erase
     lda     #OBJ_NONE
     sta     objType,x
-    jmp     checkpointReached   ; tail call
+    lda     #EVT_CHECKPOINT
+    jmp     postEvent           ; tail call (X = object)
 
 .endproc
 
@@ -2516,26 +2988,75 @@ blocked:
 ; checkpoints).
 ;
 ; Level 0 is the title page, the game levels start at 1. Falling off the
-; bottom of the screen advances to the next level (advanceLevel).
+; bottom of the screen ends the level (EVT_FALL_OFF, then by default
+; EVT_LEVEL_END), which advances to the next level (advanceLevel).
+;
+; Each level has a unique levelId (header byte, from imageConvert.py
+; --id) that picks its event handler from levelHandlerLo/Hi.
 ;-----------------------------------------------------------------------------
 
 ;-----------------------------------------------------------------------------
 ; startLevel
 ;
-; Make stored level A the active level, draw its objects and put the
-; player at its start
+; Make stored level A the active level: empty the event queue, stop the
+; timers (and any tune), camera back on the player, turn off the
+; regions, hide the actors, unlock the controls, select the level's
+; event handler, draw its objects, put
+; the player at its start and post EVT_LEVEL_START (X = levelId).
+; Safe to call from an event handler (the old level's events are dropped)
 ;-----------------------------------------------------------------------------
 
 .proc   startLevel
 
     sta     currentLevel
     jsr     copyLevel
+
+    lda     #0                  ; empty the queue, stop the timers
+    sta     eventHead
+    sta     eventTail
+    ldx     #TIMER_COUNT-1
+timers:
+    sta     timerLo,x
+    sta     timerHi,x
+    dex
+    bpl     timers
+    sta     tunePlaying         ; (A = 0) the tune timer is stopped too
+    sta     cameraMode          ; CAMERA_FOLLOW
+    sta     friendCount         ; no friends
+    sta     friendStopHops
+    ldx     #REGION_COUNT-1     ; regions off
+regions:
+    sta     regionOn,x
+    dex
+    bpl     regions
+    lda     #ACTOR_HIDDEN       ; actors hidden
+    ldx     #ACTOR_COUNT-1
+actors:
+    sta     actorColor,x
+    dex
+    bpl     actors
+    jsr     unlockInput
+
+    ldx     levelId             ; event handler (default if no entry)
+    lda     #<defaultEventHandler
+    ldy     #>defaultEventHandler
+    cpx     #LEVEL_ID_COUNT
+    bcs     setHandler
+    lda     levelHandlerLo,x
+    ldy     levelHandlerHi,x
+setHandler:
+    sta     eventHandler
+    sty     eventHandler+1
+
     jsr     initObjects
     ldx     levelStartX         ; respawn here until a checkpoint is reached
     stx     playerStartX
     ldy     levelStartY
     sty     playerStartY
-    jmp     playerInit          ; tail call
+    jsr     playerInit
+    ldx     levelId
+    lda     #EVT_LEVEL_START
+    jmp     postEvent           ; tail call
 
 .endproc
 
@@ -2572,12 +3093,10 @@ loop:
 .endproc
 
 ;-----------------------------------------------------------------------------
-; Player event hooks (sound, stats, etc)
+; Player hooks (sounds for frequent player actions; not events)
 ;
 ; May clobber A, X and Y
-; onLanded, onHeadBump and advanceLevel are tail called from playerStepY,
-; onSpikeDeath is tail called from playerUpdate,
-; checkpointReached is tail called from reachCheckpoint
+; onLanded and onHeadBump are tail called from playerStepY
 ;-----------------------------------------------------------------------------
 
 .proc   onJumpStart
@@ -2595,10 +3114,46 @@ loop:
     jmp     playSound           ; tail call
 .endproc
 
+;-----------------------------------------------------------------------------
+; killPlayer / fellOff
+;
+; killPlayer: the player dies, cause A (DEATH_*). fellOff: the player
+; fell off the bottom of the playfield (playerYHi = PLAYFIELD_HEIGHT).
+; Either makes the player inactive (not moved, drawn or touching
+; anything) and posts EVT_PLAYER_DEATH (X = cause) or EVT_FALL_OFF
+; (X = column). The event handler brings the player back (respawnPlayer,
+; startLevel). killPlayer does nothing if the player is already inactive,
+; so two deaths in one tick post one event. Clobbers A, X
+;-----------------------------------------------------------------------------
+
+.proc   killPlayer
+    bit     playerActive
+    bpl     done                ; already dead / fell off
+    tax                         ; X = cause
+    lda     #0
+    sta     playerActive
+    lda     #EVT_PLAYER_DEATH
+    jmp     postEvent           ; tail call
+done:
+    rts
+.endproc
+
+.proc   fellOff
+    lda     #0
+    sta     playerActive
+    ldx     playerXHi
+    lda     #EVT_FALL_OFF
+    jmp     postEvent           ; tail call
+.endproc
+
+;-----------------------------------------------------------------------------
+; advanceLevel
+;
+; Start the next level (after the last level, back to level 0) with the
+; level sound. The default for EVT_LEVEL_END
+;-----------------------------------------------------------------------------
+
 .proc   advanceLevel
-    ; Fell off the bottom of the screen: start the next level
-    ; (after the last level, back to level 0)
-    ; Must not leave playerYHi >= PLAYFIELD_HEIGHT for drawPlayer
     lda     #SND_LEVEL
     jsr     playSound
     ldx     currentLevel
@@ -2611,30 +3166,1143 @@ start:
     jmp     startLevel          ; tail call
 .endproc
 
-.proc   onSpikeDeath
-    lda     #SND_DEATH
-    jsr     playSound
-    jmp     respawnPlayer       ; tail call
-.endproc
-
-.proc   onCrushDeath
-    lda     #SND_DEATH
-    jsr     playSound
-    jmp     respawnPlayer       ; tail call
-.endproc
+;-----------------------------------------------------------------------------
+; respawnPlayer
+;
+; Back to the level start or the last checkpoint reached, active again.
+; The default for EVT_PLAYER_DEATH
+;-----------------------------------------------------------------------------
 
 .proc   respawnPlayer
-    ; Back to the level start or the last checkpoint reached
     ; TODO: lose a life
     ldx     playerStartX
     ldy     playerStartY
     jmp     playerInit          ; tail call
 .endproc
 
-.proc   checkpointReached
-    ; Called after a checkpoint is erased and playerStartX/Y updated
+;-----------------------------------------------------------------------------
+; Events
+;
+; Game code posts events (postEvent) into a small queue; processEvents
+; (once per tick, before drawing) passes each one to the active level's
+; event handler (eventHandler, picked by levelId in startLevel):
+;   A = event (EVT_*), X and Y = parameters (see the EVT_* constants)
+; A level handler handles the events it cares about and jumps to
+; defaultEventHandler for the rest (with A, X, Y unchanged). A level with
+; no special behavior uses defaultEventHandler itself.
+; Handlers may post events (handled in the same tick) and call startLevel.
+; Handlers may clobber A, X and Y.
+;-----------------------------------------------------------------------------
+
+;-----------------------------------------------------------------------------
+; postEvent
+;
+; Add event A with parameters X, Y to the queue. If the queue is full
+; (EVENT_QUEUE_SIZE-1 events waiting) the event is dropped (counted in
+; droppedEvents in the debug build). Clobbers A, X, preserves Y
+;-----------------------------------------------------------------------------
+
+.proc   postEvent
+
+    stx     eventTempX
+    ldx     eventHead           ; the slot at eventHead is always free
+    sta     eventId,x
+    lda     eventTempX
+    sta     eventX,x
+    tya
+    sta     eventY,x
+    inx
+    txa
+    and     #EVENT_QUEUE_SIZE-1
+    cmp     eventTail
+    beq     full                ; would catch up with the tail
+    sta     eventHead
+    rts
+full:
+.if ::DEBUG
+    inc     droppedEvents
+    bne     :+
+    dec     droppedEvents       ; stop at 255
+:
+.endif
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; processEvents
+;
+; Call once per tick: pass every queued event (oldest first, including
+; any posted by the handlers) to the level's event handler
+;-----------------------------------------------------------------------------
+
+.proc   processEvents
+
+loop:
+    ldx     eventTail
+    cpx     eventHead
+    beq     done                ; empty
+    lda     eventX,x
+    sta     eventTempX
+    ldy     eventY,x
+    lda     eventId,x
+    pha
+    inx                         ; remove it before the handler runs
+    txa
+    and     #EVENT_QUEUE_SIZE-1
+    sta     eventTail
+    ldx     eventTempX
+    pla
+    jsr     callHandler
+    jmp     loop
+done:
+    rts
+
+callHandler:
+    jmp     (eventHandler)
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; defaultEventHandler
+;
+; The default behavior for every event (A = event, X, Y = parameters):
+;   EVT_FALL_OFF        post EVT_LEVEL_END (falling goes deeper)
+;   EVT_LEVEL_END       start the next level (advanceLevel)
+;   EVT_PLAYER_DEATH    death sound (none for DEATH_KEY), respawnPlayer
+;   EVT_CHECKPOINT      checkpoint sound
+;   EVT_TIMER           TUNE_TIMER: next note of the tune (tuneTimer)
+;   anything else       nothing (EVT_SWITCH included: a switch acts like
+;                       plain background unless the level handles it)
+;-----------------------------------------------------------------------------
+
+.proc   defaultEventHandler
+
+    cmp     #EVT_FALL_OFF
+    bne     notFallOff
+    lda     #EVT_LEVEL_END
+    jmp     postEvent           ; tail call
+notFallOff:
+    cmp     #EVT_LEVEL_END
+    bne     notLevelEnd
+    jmp     advanceLevel        ; tail call
+notLevelEnd:
+    cmp     #EVT_PLAYER_DEATH
+    bne     notDeath
+    cpx     #DEATH_KEY
+    beq     respawn             ; Return pressed: quietly
+    lda     #SND_DEATH
+    jsr     playSound
+respawn:
+    jmp     respawnPlayer       ; tail call
+notDeath:
+    cmp     #EVT_CHECKPOINT
+    bne     notCheckpoint
     lda     #SND_CHECKPOINT
     jmp     playSound           ; tail call
+notCheckpoint:
+    cmp     #EVT_TIMER
+    bne     done
+    cpx     #TUNE_TIMER
+    bne     done
+    jmp     tuneTimer           ; tail call
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; Tunes
+;
+; playTune: play tune A (TUNE_*: its first note in tunePitch/tuneTicks),
+; replacing any tune playing. Each note plays for its length (playNote),
+; then TUNE_TIMER adds TUNE_GAP silent ticks before the next note. When
+; the last note's time is up, EVT_TUNE_END is posted (X = TUNE_*).
+; tuneTimer plays the next note: defaultEventHandler calls it for
+; EVT_TIMER with X = TUNE_TIMER, so a level handler only has to pass that
+; event on. While a tune plays, TUNE_TIMER is in use: level timers should
+; start at 1. A sound effect cuts a note short but the tune keeps time.
+; startLevel stops any tune (it stops the timers and clears tunePlaying)
+;-----------------------------------------------------------------------------
+
+.proc   playTune
+    sta     tuneId
+    sta     tuneStep
+    lda     #$80
+    sta     tunePlaying
+    ; fall through
+.endproc
+
+.proc   tuneTimer
+
+    bit     tunePlaying
+    bpl     done                ; TUNE_TIMER used for something else
+    ldy     tuneStep
+    lda     tuneTicks,y
+    beq     ended               ; 0 length: end of the tune
+    inc     tuneStep
+    tax                         ; note length
+    clc
+    adc     #TUNE_GAP
+    pha
+    lda     tunePitch,y
+    jsr     playNote
+    pla
+    ldx     #TUNE_TIMER         ; time to the next note
+    ldy     #0
+    jmp     startTimer          ; tail call
+ended:
+    lda     #0
+    sta     tunePlaying
+    ldx     tuneId
+    lda     #EVT_TUNE_END
+    jmp     postEvent           ; tail call
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; Actors
+;
+; Up to ACTOR_COUNT single pixels that event handlers place and move
+; (actorX = level column, actorY = row, actorColor = 0..15 or
+; ACTOR_HIDDEN). drawActors draws them over the screen every frame after
+; the background, so they aren't solid and don't change the level.
+; Rows >= PLAYFIELD_HEIGHT aren't drawn. startLevel hides them all.
+;-----------------------------------------------------------------------------
+
+.proc   drawActors
+
+    ldx     #ACTOR_COUNT-1
+loop:
+    lda     actorColor,x
+    bmi     next                ; hidden
+    sta     plotColorValue
+    lda     actorY,x
+    cmp     #PLAYFIELD_HEIGHT
+    bcs     next                ; below the playfield
+    stx     actorIndex
+    ldy     actorX,x
+    tax                         ; X = row
+    tya                         ; A = column
+    jsr     plotColor
+    ldx     actorIndex
+next:
+    dex
+    bpl     loop
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; Regions
+;
+; setRegion: watch region slot X (0..REGION_COUNT-1) using the rectangle
+; Y (REGION_*: regionDefLeft/Right/Top/Bottom, inclusive, no wrapping past
+; column 127). checkRegions (every tick) posts EVT_REGION (X = slot) when
+; the player enters it, once until they leave. clearRegion: stop watching
+; slot X. startLevel clears them all. Nothing is checked while the player
+; is inactive.
+;-----------------------------------------------------------------------------
+
+.proc   setRegion
+    lda     regionDefLeft,y
+    sta     regionLeft,x
+    lda     regionDefRight,y
+    sta     regionRight,x
+    lda     regionDefTop,y
+    sta     regionTop,x
+    lda     regionDefBottom,y
+    sta     regionBottom,x
+    lda     #0
+    sta     regionInside,x
+    lda     #1
+    sta     regionOn,x
+    rts
+.endproc
+
+.proc   clearRegion
+    lda     #0
+    sta     regionOn,x
+    rts
+.endproc
+
+.proc   checkRegions
+
+    bit     playerActive
+    bpl     done                ; dead / fell off
+    ldx     #REGION_COUNT-1
+loop:
+    lda     regionOn,x
+    beq     next
+    lda     playerXHi           ; left <= x <= right?
+    cmp     regionLeft,x
+    bcc     outside
+    lda     regionRight,x
+    cmp     playerXHi
+    bcc     outside
+    lda     playerYHi           ; top <= y <= bottom?
+    cmp     regionTop,x
+    bcc     outside
+    lda     regionBottom,x
+    cmp     playerYHi
+    bcc     outside
+    lda     regionInside,x
+    bne     next                ; already inside
+    inc     regionInside,x
+    stx     regionIndex
+    lda     #EVT_REGION
+    jsr     postEvent           ; X = slot
+    ldx     regionIndex
+    jmp     next
+outside:
+    lda     #0
+    sta     regionInside,x
+next:
+    dex
+    bpl     loop
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; copyRect
+;
+; Copy art rectangle X (RECT_*) onto the background: rectWidth bytes per
+; text row from rectSrc (imageConvert.py --rect data: one byte = 2 rows,
+; low nibble on top) to column rectX (wrapping), starting at
+; pixel row rectY for rectHeight pixel rows. rectY and rectHeight must be
+; even (whole bytes), rectWidth <= 128. The change is permanent until the
+; level restarts, and it is solid like any background.
+; ~16 cycles a byte when the rectangle doesn't wrap past column 127
+; (e.g. 364 bytes ~6K cycles), ~48 a byte when it does.
+; Uses screenPtr0/1 (source; free outside drawing) and mapPtr0/1
+; Clobbers A, X, Y
+;-----------------------------------------------------------------------------
+
+.proc   copyRect
+
+    lda     rectSrcLo,x
+    sta     screenPtr0
+    lda     rectSrcHi,x
+    sta     screenPtr1
+    lda     rectX,x
+    sta     rectCol
+    lda     rectWidth,x
+    sta     rectW
+    lda     rectHeight,x
+    lsr                         ; text rows
+    sta     rectRows
+    lda     rectY,x
+    sta     rectRow
+
+rowLoop:
+    ldy     rectRow
+    jsr     setMapPtr           ; mapPtr = text row holding rectRow
+    lda     rectCol             ; does the row wrap past column 127?
+    clc
+    adc     rectW
+    cmp     #LEVEL_WIDTH+1
+    bcs     slowRow
+
+    ; Fast: no wrap, so source and destination share the index
+    ; (~16 cycles a byte). mapPtr0 is $00 or $80, + column <= $FF
+    lda     mapPtr0
+    clc
+    adc     rectCol
+    sta     mapPtr0
+    ldy     rectW
+    dey
+fastLoop:
+    lda     (screenPtr0),y
+    sta     (mapPtr0),y
+    dey
+    bpl     fastLoop            ; (rectW <= 128)
+    jmp     nextRow
+
+    ; Slow: wraps, so the destination column is masked per byte
+slowRow:
+    lda     #0
+    sta     rectI
+byteLoop:
+    ldy     rectI
+    lda     (screenPtr0),y
+    tax
+    tya
+    clc
+    adc     rectCol
+    and     #LEVEL_WIDTH-1
+    tay
+    txa
+    sta     (mapPtr0),y
+    inc     rectI
+    lda     rectI
+    cmp     rectW
+    bcc     byteLoop
+
+nextRow:
+    lda     screenPtr0          ; next source row
+    clc
+    adc     rectW
+    sta     screenPtr0
+    bcc     :+
+    inc     screenPtr1
+:
+    inc     rectRow             ; next text row = 2 pixel rows
+    inc     rectRow
+    dec     rectRows
+    bne     rowLoop
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; copyArea
+;
+; Copy part of the background onto another part of it (e.g. art kept off
+; screen on a locked level): areaW columns from (areaSrcX, areaSrcY) to
+; (areaDstX, areaDstY), areaH pixel rows. Rows and height even (whole
+; bytes); neither area may wrap past column 127. ~16 cycles a byte.
+; Uses screenPtr0/1 (source; free outside drawing) and mapPtr0/1
+; Clobbers A, Y, areaSrcY, areaDstY
+;-----------------------------------------------------------------------------
+
+.proc   copyArea
+
+    lda     areaH
+    lsr                         ; byte rows
+    sta     rectRows
+rowLoop:
+    ldy     areaSrcY            ; source row pointer -> screenPtr
+    jsr     setMapPtr
+    lda     mapPtr0             ; $00 or $80, + column <= $FF
+    clc
+    adc     areaSrcX
+    sta     screenPtr0
+    lda     mapPtr1
+    sta     screenPtr1
+    ldy     areaDstY            ; destination row pointer -> mapPtr
+    jsr     setMapPtr
+    lda     mapPtr0
+    clc
+    adc     areaDstX
+    sta     mapPtr0
+
+    ldy     areaW
+    dey
+byteLoop:
+    lda     (screenPtr0),y
+    sta     (mapPtr0),y
+    dey
+    bpl     byteLoop
+
+    inc     areaSrcY            ; next byte row = 2 pixel rows
+    inc     areaSrcY
+    inc     areaDstY
+    inc     areaDstY
+    dec     rectRows
+    bne     rowLoop
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; Friends
+;
+; Nibble's friends are actors 0..friendCount-1 with a state (FRIEND_*).
+; addFriend (X = column, Y = standing row, A = color) adds one, hopping;
+; it returns X = its index. A handler calls updateFriends every
+; FRIEND_TICKS (on its own timer); it returns A = friends not gone (Z set
+; when none are left, so the timer can stop). States:
+;   FRIEND_HOP    rest a random time, hop a random height (hopProfile),
+;                 SND_HOP on takeoff if on screen. Once friendStopHops
+;                 bit 7 is set they stand as soon as they're on the ground
+;   FRIEND_STAND  stay put
+;   FRIEND_FALL   drop a row a step; hidden (gone) below the playfield
+;   FRIEND_CHEER  hop cheerProfile from friendHopPos = 0 (3 quick hops),
+;                 then FRIEND_RUN
+;   FRIEND_RUN    a column right a step; hidden (gone) once off screen
+;   FRIEND_GONE   hidden, done
+; startLevel clears them (friendCount = 0, friendStopHops = 0).
+;-----------------------------------------------------------------------------
+
+FRIEND_TICKS        = 2         ; ticks per friend step
+HOP_WAIT_MIN        = 4         ; friend steps resting between hops: MIN +
+HOP_WAIT_RANDOM     = $1F       ;   (random & RANDOM), 8..70 ticks
+.assert HOP_WAIT_MIN >= 1, error, "HOP_WAIT_MIN must be at least 1"
+
+FRIEND_HOP          = 0         ; friendState values
+FRIEND_STAND        = 1
+FRIEND_FALL         = 2
+FRIEND_GONE         = 3
+FRIEND_CHEER        = 4
+FRIEND_RUN          = 5
+
+.proc   addFriend
+    pha
+    txa
+    ldx     friendCount
+    sta     actorX,x
+    tya
+    sta     actorY,x
+    sta     friendBaseY,x
+    pla
+    sta     actorColor,x
+    lda     #FRIEND_HOP
+    sta     friendState,x
+    jsr     restFriend
+    inc     friendCount
+    rts
+.endproc
+
+.proc   updateFriends
+
+    lda     #0
+    sta     friendActive
+    ldx     friendCount
+    beq     done                ; none
+    dex
+loop:
+    lda     friendState,x
+    cmp     #FRIEND_GONE
+    beq     next
+    inc     friendActive
+    cmp     #FRIEND_HOP
+    bne     :+
+    jsr     hopFriend
+    jmp     next
+:
+    cmp     #FRIEND_FALL
+    bne     :+
+    jsr     fallFriend
+    jmp     next
+:
+    cmp     #FRIEND_CHEER
+    bne     :+
+    jsr     cheerFriend
+    jmp     next
+:
+    cmp     #FRIEND_RUN
+    bne     next                ; standing
+    jsr     runFriend
+next:
+    dex
+    bpl     loop
+done:
+    lda     friendActive
+    rts
+
+.endproc
+
+; FRIEND_HOP friend X: count down its rest, then start a hop of random
+; height, or follow its hop until it lands and rests again. Preserves X
+.proc   hopFriend
+
+    lda     friendHopPos,x
+    bmi     resting
+    tay                         ; in a hop
+    lda     hopProfile,y
+    bne     inAir
+    lda     friendBaseY,x       ; landed (0): rest again
+    sta     actorY,x
+    jsr     restFriend
+    bit     friendStopHops
+    bpl     done
+stand:
+    lda     #FRIEND_STAND       ; told to stop: stay put
+    sta     friendState,x
+    rts
+inAir:
+    eor     #$FF                ; actorY = standing row - height
+    sec
+    adc     friendBaseY,x
+    sta     actorY,x
+    inc     friendHopPos,x
+    rts
+resting:
+    bit     friendStopHops
+    bmi     stand               ; resting: stop now
+    dec     friendHopWait,x
+    bne     done
+    jsr     random              ; rested: hop, random height
+    and     #3
+    tay
+    lda     hopStart,y
+    sta     friendHopPos,x
+    jmp     hopChirp            ; tail call
+done:
+    rts
+
+.endproc
+
+; FRIEND_CHEER friend X: next cheerProfile entry (bit 7 = chirp, $FF =
+; done: start running). Preserves X
+.proc   cheerFriend
+
+    ldy     friendHopPos,x
+    lda     cheerProfile,y
+    cmp     #$FF
+    bne     hop
+    lda     #FRIEND_RUN         ; cheered: run off
+    sta     friendState,x
+    lda     friendBaseY,x
+    sta     actorY,x
+    rts
+hop:
+    inc     friendHopPos,x
+    sta     friendTemp
+    and     #$7F                ; height
+    eor     #$FF                ; actorY = standing row - height
+    sec
+    adc     friendBaseY,x
+    sta     actorY,x
+    bit     friendTemp
+    bpl     done
+    jmp     hopChirp            ; tail call
+done:
+    rts
+
+.endproc
+
+; FRIEND_RUN friend X: a column to the right; once off screen it is
+; hidden and gone. Preserves X
+.proc   runFriend
+    inc     actorX,x
+    lda     actorX,x
+    sec
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcc     done                ; still on screen
+    lda     #ACTOR_HIDDEN
+    sta     actorColor,x
+    lda     #FRIEND_GONE
+    sta     friendState,x
+done:
+    rts
+.endproc
+
+; FRIEND_FALL friend X drops a row; below the playfield it is hidden and
+; gone. Preserves X
+.proc   fallFriend
+    inc     actorY,x
+    lda     actorY,x
+    cmp     #PLAYFIELD_HEIGHT
+    bcc     done
+    lda     #ACTOR_HIDDEN       ; fell out of sight
+    sta     actorColor,x
+    lda     #FRIEND_GONE
+    sta     friendState,x
+done:
+    rts
+.endproc
+
+; Friend X rests (not hopping) for HOP_WAIT_MIN + (random &
+; HOP_WAIT_RANDOM) friend steps. Preserves X
+.proc   restFriend
+    lda     #$FF                ; not in a hop
+    sta     friendHopPos,x
+    jsr     random
+    and     #HOP_WAIT_RANDOM
+    clc
+    adc     #HOP_WAIT_MIN
+    sta     friendHopWait,x
+    rts
+.endproc
+
+; SND_HOP for friend X if it is on screen (only if nothing else is
+; playing, so it never cuts off a tune). Preserves X
+.proc   hopChirp
+    lda     actorX,x
+    sec
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcs     done
+    stx     friendIndex
+    lda     #SND_HOP
+    jsr     playSoundIfIdle
+    ldx     friendIndex
+done:
+    rts
+.endproc
+
+;-----------------------------------------------------------------------------
+; titleEvents
+;
+; Event handler for level 0 (title page). Each time it starts (at boot
+; and after the last level):
+;   - play TUNE_TITLE (the controls stay live)
+;   - Nibble's friends (addFriend) hop in place just off the first screen
+;     (TITLE_FRIEND_TIMER, every FRIEND_TICKS)
+;   - when the player enters REGION_TITLE: lock the controls, the friends
+;     land, the camera pans to the hole (TITLE_CAMERA_X), then
+;     (TITLE_SCRIPT_TIMER) the earth opens in TITLE_FRAMES art frames
+;     (copyRect, a note each), then the friends fall in one by one, left
+;     to right (a note each). When the last one is gone the controls
+;     unlock and the camera pans back to the player, who can jump in
+;     after them (falling off the bottom goes to level 1 as usual).
+; Positions, colors, art and timing are in the title* tables.
+;-----------------------------------------------------------------------------
+
+TITLE_FRIEND_TIMER  = 1         ; timers (0 is the tune)
+TITLE_SCRIPT_TIMER  = 2
+TITLE_REGION        = 0         ; region slot
+TITLE_CAMERA_X     = 66        ; left column the camera pans to: shows
+                                ; 66..105, the hole (73..98) in the middle
+TITLE_FIRST_DELAY   = 120       ; ticks (2 sec) of hopping from the pan
+                                ; arriving to the first frame
+TITLE_DROP_TICKS    = 12        ; ticks between friends falling in
+TITLE_NOTE_TICKS    = 10        ; length of each falling friend's note
+                                ; (earth frame notes: titleFrameNote)
+
+.proc   titleEvents
+
+    cmp     #EVT_LEVEL_START
+    bne     notStart
+    jmp     titleInit           ; tail call
+notStart:
+    cmp     #EVT_TIMER
+    bne     notTimer
+    cpx     #TITLE_FRIEND_TIMER
+    bne     :+
+    jmp     titleFriendStep     ; tail call
+:
+    cpx     #TITLE_SCRIPT_TIMER
+    bne     default             ; (timer 0: the tune, A = EVT_TIMER)
+    jmp     titleScriptStep     ; tail call
+notTimer:
+    cmp     #EVT_CAMERA_DONE
+    bne     notCamera
+    jmp     titleCameraDone     ; tail call
+notCamera:
+    cmp     #EVT_REGION
+    bne     default
+    cpx     #TITLE_REGION
+    bne     default
+    jmp     titleStartScene     ; tail call
+default:
+    jmp     defaultEventHandler ; tail call
+
+.endproc
+
+; Level start: tune, friends hopping, watch the region
+.proc   titleInit
+
+    lda     #TUNE_TITLE
+    jsr     playTune
+    lda     #0
+    sta     titleIndex
+loop:
+    ldy     titleIndex          ; friend titleIndex: hopping
+    lda     titleFriendColor,y
+    pha
+    ldx     titleFriendX,y
+    lda     titleFriendY,y
+    tay
+    pla
+    jsr     addFriend
+    inc     titleIndex
+    lda     titleIndex
+    cmp     #TITLE_FRIENDS
+    bcc     loop
+    ldx     #TITLE_REGION
+    ldy     #REGION_TITLE
+    jsr     setRegion
+    lda     #FRIEND_TICKS
+    ldx     #TITLE_FRIEND_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+
+.endproc
+
+; TITLE_FRIEND_TIMER: move the friends. When the last one has fallen in,
+; unlock the controls and pan back to the player (the timer stops)
+.proc   titleFriendStep
+
+    jsr     updateFriends
+    beq     allGone
+    lda     #FRIEND_TICKS
+    ldx     #TITLE_FRIEND_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+allGone:
+    jsr     unlockInput         ; the player's turn
+    jmp     returnCamera        ; and back to him (tail call)
+
+.endproc
+
+; REGION_TITLE entered: lock the controls and pan to the hole (once per
+; level start). The friends keep hopping
+.proc   titleStartScene
+
+    jsr     lockInput
+    ldx     #TITLE_REGION
+    jsr     clearRegion
+    lda     #TITLE_CAMERA_X     ; show the hole; the scene starts when the
+    jmp     panCamera           ; camera gets there (tail call)
+
+.endproc
+
+; EVT_CAMERA_DONE: the pan reached the hole: start the scene steps after
+; TITLE_FIRST_DELAY of watching the friends hop
+.proc   titleCameraDone
+
+    cpx     #CAMERA_PAN
+    bne     done                ; (back on the player: nothing to do)
+    lda     #0
+    sta     titleStep
+    lda     #TITLE_FIRST_DELAY
+    ldx     #TITLE_SCRIPT_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+done:
+    rts
+
+.endproc
+
+; TITLE_SCRIPT_TIMER: steps 0..TITLE_FRAMES-1 draw the earth frames, then
+; one step per friend starts it falling (left to right)
+.proc   titleScriptStep
+
+    ldx     titleStep
+    inc     titleStep
+    cpx     #TITLE_FRAMES
+    bcs     drop
+    lda     #$80                ; the earth moves: the friends stop hopping
+    sta     friendStopHops      ; (once they land)
+    stx     titleIndex          ; earth frame
+    lda     titleFrameRect,x
+    tax
+    jsr     copyRect
+    ldy     titleIndex
+    ldx     titleFrameNote,y
+    lda     titleFramePitch,y
+    jsr     playNote
+    ldy     titleIndex
+    lda     titleFrameDelay,y
+    bne     restart             ; always (delays are > 0)
+
+drop:
+    txa                         ; friend = step - TITLE_FRAMES
+    sec
+    sbc     #TITLE_FRAMES
+    cmp     #TITLE_FRIENDS
+    bcs     done                ; all dropped: scene over
+    tax
+    lda     #FRIEND_FALL
+    sta     friendState,x
+    lda     titleDropPitch,x
+    ldx     #TITLE_NOTE_TICKS
+    jsr     playNote
+    lda     #TITLE_DROP_TICKS
+restart:
+    ldx     #TITLE_SCRIPT_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; boss1Events
+;
+; Event handler for boss1:
+;   - intro: the controls lock; after BOSS_RISE_DELAY the slime boss rises
+;     out of the ooze, BOSS_BYTE_ROWS steps of BOSS_RISE_TICKS, each
+;     showing 2 more of his rows (copyArea from the copy of him kept
+;     BOSS_SRC_X - BOSS_X columns to the right, off the locked screen),
+;     standing on the ooze at BOSS_FLOOR, with a bubble each step. After
+;     BOSS_SONG_DELAY, TUNE_BOSS plays, and the controls unlock when it
+;     ends. (The drips wait while the controls are locked.)
+;   - a friend is caged at BOSS_FRIEND_X/Y: he stands still during the
+;     intro, then hops (BOSS_FRIEND_TIMER) once the controls unlock
+;   - its switch opens the cage by removing the switch's color (light
+;     blue) everywhere and makes where the player is the respawn point
+;     (no dying to get back to the left: he has to ride the platform).
+;     Outro (controls locked throughout, the drips removed for good so
+;     the way back is easy): the friend lands; once the switch sound is
+;     over (BOSS_SINK_DELAY) the boss sinks back into the ooze (the rise
+;     in reverse, bubbling); BOSS_OUTRO_DELAY; TUNE_TITLE (happy);
+;     BOSS_OUTRO_DELAY; the friend hops 3 times and runs off to the
+;     right; then the controls unlock
+; bossPhase says what BOSS_TIMER does next; the end of TUNE_BOSS (intro)
+; unlocks, the end of TUNE_TITLE (outro) leads to the cheer.
+;-----------------------------------------------------------------------------
+
+BOSS_PHASE_INTRO    = 0         ; bossPhase: rising, intro tune
+BOSS_PHASE_SINK     = 1         ; switch pressed: sinking
+BOSS_PHASE_SONG     = 2         ; sunk: pause, then the title tune
+BOSS_PHASE_CHEER    = 3         ; tune over: pause, the friend cheers, runs
+
+BOSS_TIMER          = 1         ; timer for the boss steps (0 is the tune)
+BOSS_FRIEND_TIMER   = 2         ; friend steps
+BOSS_FRIEND_X       = 36        ; the caged friend (aqua), standing row
+BOSS_FRIEND_Y       = 30
+BOSS_FRIEND_COLOR   = $E
+BOSS_FRIEND         = 0         ; his friend index
+BOSS_SINK_DELAY     = 36        ; ticks from the switch to sinking (the
+                                ; length of SND_SWITCH)
+BOSS_OUTRO_DELAY    = 60        ; ticks (1 sec) sunk -> tune, tune -> cheer
+BOSS_X              = 6         ; boss area: left column (on screen)
+BOSS_SRC_X          = BOSS_X + 64   ; the copy of him (off screen)
+BOSS_WIDTH          = 27        ; columns 6..32
+BOSS_TOP            = 16        ; top row of the boss (rows BOSS_TOP-2 and
+                                ; -1 of the copy must be blank: sinking
+                                ; copies them in to erase)
+BOSS_BYTE_ROWS      = 10        ; rows 16..35
+BOSS_FLOOR          = BOSS_TOP + BOSS_BYTE_ROWS * 2     ; ooze top row: 36
+BOSS_RISE_DELAY     = 60        ; ticks from the level start to rising
+BOSS_RISE_TICKS     = 6         ; ticks per step (2 rows), 1 sec in all
+BOSS_SONG_DELAY     = 90        ; ticks (1.5 sec) from risen to TUNE_BOSS
+BUBBLE_PITCH        = 120       ; each step's bubble starts at pitch
+BUBBLE_RANDOM       = $3F       ;   BUBBLE_PITCH + (random & RANDOM)
+.assert BUBBLE_PITCH + BUBBLE_RANDOM <= 200, error, "bubble pitch too low (VBL latency)"
+
+.proc   boss1Events
+
+    cmp     #EVT_LEVEL_START
+    bne     notStart
+    jsr     lockInput
+    lda     #0
+    sta     bossRiseStep
+    sta     bossPhase           ; BOSS_PHASE_INTRO
+    ldx     #BOSS_FRIEND_X      ; the caged friend, standing still for now
+    ldy     #BOSS_FRIEND_Y
+    lda     #BOSS_FRIEND_COLOR
+    jsr     addFriend
+    lda     #FRIEND_STAND
+    sta     friendState,x
+    lda     #BOSS_RISE_DELAY
+    ldx     #BOSS_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+notStart:
+    cmp     #EVT_TIMER
+    bne     notTimer
+    cpx     #BOSS_TIMER
+    bne     :+
+    jmp     bossStep            ; tail call
+:
+    cpx     #BOSS_FRIEND_TIMER
+    bne     default             ; (timer 0: tunes, A = EVT_TIMER)
+    jmp     bossFriendStep      ; tail call
+notTimer:
+    cmp     #EVT_TUNE_END
+    bne     notTuneEnd
+    cpx     #TUNE_TITLE
+    beq     outroTune           ; (the happy tune only plays in the outro)
+    cpx     #TUNE_BOSS
+    bne     default
+    jsr     unlockInput         ; intro over: the friend starts hopping
+    ldx     #BOSS_FRIEND
+    lda     #FRIEND_HOP
+    sta     friendState,x
+    jmp     bossFriendStep      ; tail call (starts the timer)
+outroTune:
+    lda     #BOSS_PHASE_CHEER   ; outro tune over: pause, then cheer
+    sta     bossPhase
+    lda     #BOSS_OUTRO_DELAY
+    ldx     #BOSS_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+notTuneEnd:
+    cmp     #EVT_SWITCH
+    bne     default
+    jmp     bossSwitch          ; tail call
+default:
+    jmp     defaultEventHandler ; tail call
+
+.endproc
+
+; BOSS_FRIEND_TIMER: move the friend until he is gone (ran off: the
+; outro is over, unlock the controls)
+.proc   bossFriendStep
+    jsr     updateFriends
+    beq     gone
+    lda     #FRIEND_TICKS
+    ldx     #BOSS_FRIEND_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+gone:
+    jmp     unlockInput         ; tail call
+.endproc
+
+; BOSS_TIMER: the next step of the current bossPhase
+.proc   bossStep
+    lda     bossPhase
+    bne     :+
+    jmp     bossRise            ; intro (tail call)
+:
+    cmp     #BOSS_PHASE_SINK
+    bne     :+
+    jmp     bossSink            ; tail call
+:
+    cmp     #BOSS_PHASE_SONG
+    bne     cheer
+    lda     #TUNE_TITLE         ; sunk and waited: the happy title tune
+    jmp     playTune            ; tail call
+cheer:
+    ldx     #BOSS_FRIEND        ; tune over and waited: cheer, run off
+    lda     #FRIEND_CHEER
+    sta     friendState,x
+    lda     #0
+    sta     friendHopPos,x
+    rts
+.endproc
+
+; EVT_SWITCH (X = switch): lock the controls for the outro, open the cage
+; (remove the switch's color everywhere), remove the drips, respawn where
+; the player is now, the friend lands; once the switch sound is over the
+; boss sinks
+.proc   bossSwitch
+    lda     objColor,x
+    jsr     clearColor
+    jsr     lockInput
+    lda     #OBJ_DRIP           ; no more drips: an easy way back
+    jsr     removeObjects
+    lda     #SND_SWITCH
+    jsr     playSound
+    lda     playerXHi           ; respawn here from now on
+    sta     playerStartX
+    lda     playerYHi
+    sta     playerStartY
+    ldx     #BOSS_FRIEND        ; the friend stops and lands
+    lda     #FRIEND_STAND
+    sta     friendState,x
+    lda     friendBaseY,x
+    sta     actorY,x
+    lda     #BOSS_PHASE_SINK    ; BOSS_TIMER now sinks him
+    sta     bossPhase
+    lda     #BOSS_SINK_DELAY
+    ldx     #BOSS_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+.endproc
+
+; Copy areaH rows of the boss copy from row A to the bottom of his area
+; (just above the ooze) and bubble. Used by bossRise and bossSink
+.proc   bossShow
+    sta     areaSrcY
+    lda     #BOSS_FLOOR         ; bottom aligned on the ooze
+    sec
+    sbc     areaH
+    sta     areaDstY
+    lda     #BOSS_SRC_X
+    sta     areaSrcX
+    lda     #BOSS_X
+    sta     areaDstX
+    lda     #BOSS_WIDTH
+    sta     areaW
+    jsr     copyArea
+    lda     #SND_BUBBLE         ; blub, at a random pitch
+    jsr     playSound
+    jsr     random
+    and     #BUBBLE_RANDOM
+    clc
+    adc     #BUBBLE_PITCH
+    sta     soundPitch
+    rts
+.endproc
+
+; BOSS_TIMER after the switch: sink one step: bossRiseStep byte rows
+; left, plus the blank row above the copy to erase the row he left. When
+; he's gone: BOSS_OUTRO_DELAY, then the title tune (BOSS_PHASE_SONG)
+.proc   bossSink
+    dec     bossRiseStep
+    lda     bossRiseStep        ; rows left + the blank one
+    clc
+    adc     #1
+    asl
+    sta     areaH
+    lda     #BOSS_TOP-2         ; from the blank row above his head
+    jsr     bossShow
+    lda     #BOSS_RISE_TICKS
+    ldy     bossRiseStep
+    bne     timer
+    lda     #BOSS_PHASE_SONG    ; gone: pause, then the tune again
+    sta     bossPhase
+    lda     #BOSS_OUTRO_DELAY
+timer:
+    ldx     #BOSS_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+.endproc
+
+; BOSS_TIMER: rise one more step: the top bossRiseStep byte rows of the
+; boss go at the bottom of his area, just above the ooze, with a bubble.
+; After the last step, wait BOSS_SONG_DELAY, then play TUNE_BOSS (the
+; controls unlock when it ends)
+.proc   bossRise
+
+    lda     bossRiseStep
+    cmp     #BOSS_BYTE_ROWS
+    bcc     rise
+    lda     #TUNE_BOSS          ; risen and waited: scary tune
+    jmp     playTune            ; tail call
+
+rise:
+    inc     bossRiseStep
+    lda     bossRiseStep        ; height = 2 rows per step
+    asl
+    sta     areaH
+    lda     #BOSS_TOP           ; from the top of his head
+    jsr     bossShow
+
+    lda     #BOSS_RISE_TICKS    ; next step
+    ldy     bossRiseStep
+    cpy     #BOSS_BYTE_ROWS
+    bcc     timer
+    lda     #BOSS_SONG_DELAY    ; risen: pause before the tune
+timer:
+    ldx     #BOSS_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; Timers
+;
+; TIMER_COUNT level timers counting down once per tick (60 per second).
+; startTimer: start timer X (0..TIMER_COUNT-1) at A (low), Y (high) ticks;
+; 0 stops it. When a timer reaches 0 it posts EVT_TIMER (X = timer).
+; startLevel stops them all.
+;-----------------------------------------------------------------------------
+
+.proc   startTimer
+    sta     timerLo,x
+    tya
+    sta     timerHi,x
+    rts
+.endproc
+
+.proc   updateTimers
+
+    ldx     #TIMER_COUNT-1
+loop:
+    lda     timerLo,x
+    bne     count
+    lda     timerHi,x
+    beq     next                ; stopped
+    dec     timerHi,x
+count:
+    dec     timerLo,x
+    bne     next
+    lda     timerHi,x
+    bne     next
+    stx     timerIndex          ; reached 0
+    lda     #EVT_TIMER
+    jsr     postEvent           ; X = timer
+    ldx     timerIndex
+next:
+    dex
+    bpl     loop
+    rts
+
 .endproc
 
 ;-----------------------------------------------------------------------------
@@ -2668,6 +4336,9 @@ quit_params:
 machineType:    .byte   MACHINE_IIE     ; set by initMachine
 screenPage:     .byte   $00     ; Either $00 or $04 to add to line page
 scrollOffset:   .byte   0       ; buffer column at left edge, 0..127
+cameraMode:     .byte   CAMERA_FOLLOW   ; CAMERA_* (updateScrollOffset)
+cameraTarget:   .byte   0       ; left column to slide to
+cameraTimer:    .byte   0       ; ticks to the next column
 
 inputState:     .byte   0       ; INPUT_* bits held this tick
 inputPrev:      .byte   0       ; INPUT_* bits held last tick
@@ -2677,6 +4348,7 @@ tapCompare:     .byte   0       ; drawScreen pass for next paddle tap
 paddleInput:    .byte   INPUT_LEFT, 0, INPUT_RIGHT  ; indexed by paddleTaps
 joystickFound:  .byte   $80     ; bit 7 set if a joystick (set by detectJoystick)
 keyDir:         .byte   0       ; INPUT_LEFT / INPUT_RIGHT from the arrow keys
+inputLocked:    .byte   0       ; bit 7 set while the controls are locked
 
 playerXHi:      .byte   20      ; level column 0..127 (drives scrolling)
 playerXLo:      .byte   0       ; subpixel (1/256 cell)
@@ -2692,13 +4364,35 @@ playerJumpBuffer:   .byte   0   ; ticks left on a buffered jump press
 playerHitSpike: .byte   0       ; non-zero if a spike was touched this tick
 playerStartX:   .byte   0       ; respawn column (level start or checkpoint)
 playerStartY:   .byte   0       ; respawn row
+playerActive:   .byte   $80     ; bit 7 set while alive and on the playfield
+bumpSideX:      .byte   0       ; cell walked into this tick (checkSwitch)
+bumpSideY:      .byte   $FF     ;   row, $FF = none
+bumpHead:       .byte   0       ; non-zero if the head bumped this tick
 
 currentLevel:   .byte   0       ; stored level that is active (0 = title)
 randomSeed:     .byte   $A5     ; random state (never 0)
 
-clearTop:       .byte   0       ; pressSwitch: color to clear (top pixel)
+; Event queue (postEvent / processEvents): eventTail = oldest event,
+; eventHead = next free slot, empty when equal
+eventHead:      .byte   0
+eventTail:      .byte   0
+eventId:        .res    EVENT_QUEUE_SIZE    ; EVT_*
+eventX:         .res    EVENT_QUEUE_SIZE    ; parameters
+eventY:         .res    EVENT_QUEUE_SIZE
+eventTempX:     .byte   0
+eventHandler:   .word   defaultEventHandler ; active level's handler (startLevel)
+.assert <eventHandler <> $FF, error, "eventHandler must not end a page (JMP indirect bug)"
+.if DEBUG
+droppedEvents:  .byte   0       ; events lost to a full queue (stops at 255)
+.endif
+
+timerLo:        .res    TIMER_COUNT ; ticks left, 0 = stopped (startTimer)
+timerHi:        .res    TIMER_COUNT
+timerIndex:     .byte   0       ; timer being updated
+
+clearTop:       .byte   0       ; clearColor: color to clear (top pixel)
 clearBottom:    .byte   0       ;   (bottom pixel)
-bgTop:          .byte   0       ; pressSwitch: background (top pixel)
+bgTop:          .byte   0       ; clearColor: background (top pixel)
 bgBottom:       .byte   0       ;   (bottom pixel)
 
 soundId:        .byte   0       ; SND_* playing (valid while soundTicks > 0)
@@ -2707,10 +4401,10 @@ soundPitch:     .byte   0       ; delay count (half period ~5 * n + 30 cycles)
 soundSlide:     .byte   0       ; added to soundPitch every tick (signed)
 
 ; Sound tables, indexed by SND_*
-;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch
-soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200
-soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5
-soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36
+;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch  hop     bubble
+soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200,    50,     150
+soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5,    <-6,    <-12
+soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36,     5,      4
 ; jump: ~2.2KHz rising, land: ~800Hz falling thud, ride: ~520Hz tick each
 ; platform move, crack: ~2.8KHz short (ledge stepped on / about to fall),
 ; crumble: ~1.5KHz falling to ~550Hz (ledge gone), death: ~940Hz falling
@@ -2720,19 +4414,157 @@ soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,     
 ; rising plip (drip on screen reaches the bottom or splashes), pew: ~3.8KHz
 ; falling to ~1.7KHz (bullet on screen fires), switch: ~480Hz rising to
 ; ~2.7KHz over 0.6 sec (switch pressed, longest and lowest of the rising
-; "good" sounds)
+; "good" sounds), hop: ~1.8KHz rising to ~3.2KHz, a quick chirp (title
+; friends hopping, shorter than jump), bubble: a low quick rising blub
+; (bossRise starts each at a random pitch 120..183, ~810..540Hz, rising
+; about a third in 4 ticks)
 SOUND_COUNT = * - soundTicksTable
 .assert soundTicksTable - soundSlideTable = SOUND_COUNT, error, "sound tables differ in length"
 .assert soundSlideTable - soundPitchTable = SOUND_COUNT, error, "sound tables differ in length"
+
+; Tunes (playTune): every tune's notes, one table per field. A tune is a
+; run of notes ending with a 0 length; TUNE_* is the index of its first
+; note. Keep the two tables in step.
+; pitch = (1020484 / (2 * Hz) - 30) / 5, e.g. C5 523Hz = 189,
+; E5 659Hz = 149, G5 784Hz = 124, C6 1047Hz = 92 (within ~10 cents);
+; pitch <= ~200, so the lowest note is ~B4
+;                       title: C5 E5 G5 C6, a rising arpeggio (title page)
+;                       |                               boss: G5 F#5 F5, creeping down,
+;                       |                               |       then a tritone drop to C#5
+tunePitch:      .byte   189,149,124,92,0,               124,132,140,178,0
+tuneTicks:      .byte   8,8,8,24,0,                     12,12,12,40,0
+tuneEnd:
+TUNE_TITLE      = 0             ; index of each tune's first note
+TUNE_BOSS       = 5
+.assert tuneEnd - tuneTicks = tuneTicks - tunePitch, error, "tune tables differ in length"
+.assert tuneEnd - tuneTicks <= 256, error, "tune tables must fit in 256 bytes"
+tuneId:         .byte   0       ; TUNE_* playing
+tuneStep:       .byte   0       ; next note (index into tunePitch/tuneTicks)
+tunePlaying:    .byte   0       ; bit 7 set while a tune plays
+
+; Actors (drawActors)
+actorX:         .res    ACTOR_COUNT     ; level column
+actorY:         .res    ACTOR_COUNT     ; row
+actorColor:     .res    ACTOR_COUNT, ACTOR_HIDDEN   ; 0..15, ACTOR_HIDDEN
+actorIndex:     .byte   0
+plotColorValue: .byte   0       ; plotColor's color (0..15)
+
+; Region slots (setRegion / checkRegions)
+regionOn:       .res    REGION_COUNT    ; non-zero = watched
+regionLeft:     .res    REGION_COUNT
+regionRight:    .res    REGION_COUNT
+regionTop:      .res    REGION_COUNT
+regionBottom:   .res    REGION_COUNT
+regionInside:   .res    REGION_COUNT    ; player inside (posted already)
+regionIndex:    .byte   0
+
+; Region rectangles for setRegion, indexed by REGION_* (inclusive)
+REGION_TITLE    = 0             ; title: stop before the hole
+;                       title
+regionDefLeft:  .byte   72
+regionDefRight: .byte   75
+regionDefTop:   .byte   31
+regionDefBottom:.byte   34
+
+; Art rectangles for copyRect, indexed by RECT_* (rectY and rectHeight in
+; pixel rows, both even). The data and its position come from
+; imageConvert.py --rect (coordinates in build.bat)
+RECT_TITLE_HOLE1 = 0
+RECT_TITLE_HOLE2 = 1
+RECT_TITLE_HOLE3 = 2
+;                       hole1               hole2               hole3
+rectSrcLo:      .lobytes titleHole1,        titleHole2,         titleHole3
+rectSrcHi:      .hibytes titleHole1,        titleHole2,         titleHole3
+rectX:          .byte   TITLE_HOLE1_X,      TITLE_HOLE2_X,      TITLE_HOLE3_X
+rectY:          .byte   TITLE_HOLE1_Y,      TITLE_HOLE2_Y,      TITLE_HOLE3_Y
+rectWidth:      .byte   TITLE_HOLE1_WIDTH,  TITLE_HOLE2_WIDTH,  TITLE_HOLE3_WIDTH
+rectHeight:     .byte   TITLE_HOLE1_HEIGHT, TITLE_HOLE2_HEIGHT, TITLE_HOLE3_HEIGHT
+rectEnd:
+.assert rectEnd - rectHeight = rectWidth - rectY, error, "rect tables differ in length"
+areaSrcX:       .byte   0       ; copyArea parameters
+areaSrcY:       .byte   0
+areaDstX:       .byte   0
+areaDstY:       .byte   0
+areaW:          .byte   0
+areaH:          .byte   0       ; pixel rows (even)
+bossRiseStep:   .byte   0       ; boss1: byte rows of him showing
+bossPhase:      .byte   0       ; boss1: BOSS_PHASE_*
+removeType:     .byte   0       ; removeObjects: OBJ_* to remove
+rectCol:        .byte   0       ; copyRect working values
+rectW:          .byte   0
+rectRows:       .byte   0
+rectRow:        .byte   0
+rectI:          .byte   0
+
+; Title scene (titleEvents): the friends stand on the mound (top row 32,
+; columns 79..92) where the earth opens (level0_hole1..3.png)
+TITLE_FRIENDS   = 4
+;                       yellow  pink    green   orange
+titleFriendX:   .byte   83,     86,     88,     91
+titleFriendY:   .byte   31,     31,     31,     31      ; standing row
+titleFriendColor:.byte  $D,     $B,     $C,     $9
+.assert TITLE_FRIENDS <= ACTOR_COUNT, error, "too many title friends for the actors"
+; Hops: rows above the standing row, one entry per friend step, each
+; ending with 0 (landed). hopStart is picked by random & 3, so 2 rows
+; high is twice as likely as 1 or 3
+hopProfile:
+HOP_1 = * - hopProfile
+                .byte   1,1,1,0
+HOP_2 = * - hopProfile
+                .byte   1,2,2,2,1,0
+HOP_3 = * - hopProfile
+                .byte   1,2,3,3,3,2,1,0
+hopStart:       .byte   HOP_1,  HOP_2,  HOP_2,  HOP_3
+; Cheer: 3 quick hops (bit 7 = chirp on takeoff), $FF = done
+cheerProfile:   .byte   $81,2,2,1,0, $81,2,2,1,0, $81,2,2,1,0, $FF
+
+; Friends (addFriend / updateFriends): actors 0..friendCount-1
+friendCount:    .byte   0
+friendBaseY:    .res    ACTOR_COUNT     ; standing row
+friendState:    .res    ACTOR_COUNT     ; FRIEND_*
+friendHopPos:   .res    ACTOR_COUNT     ; hopProfile / cheerProfile index,
+                                        ; $FF = resting
+friendHopWait:  .res    ACTOR_COUNT     ; friend steps left to rest
+friendStopHops: .byte   0       ; bit 7: hopping friends stand once landed
+friendActive:   .byte   0       ; updateFriends: friends not gone
+friendIndex:    .byte   0
+friendTemp:     .byte   0
+; Earth frames: the rect for each and its note (E5 D5 C5, falling)
+TITLE_FRAMES    = 3
+titleFrameRect: .byte   RECT_TITLE_HOLE1, RECT_TITLE_HOLE2, RECT_TITLE_HOLE3
+; G5 Eb5 C5: a falling C minor arpeggio (sad, against the title tune's
+; rising C major), long notes with the last one held. titleFrameDelay is
+; the ticks from each frame to the next step (keep it > the note so it
+; isn't cut off, and > 0)
+;                       G5      Eb5     C5
+titleFramePitch:.byte   124,    158,    189
+titleFrameNote: .byte   28,     28,     44      ; note length in ticks
+titleFrameDelay:.byte   32,     32,     52      ; ticks to the next step
+; A note as each friend falls in (C6 A5 F5 D5, falling)
+titleDropPitch: .byte   92,     110,    140,    168
+titleStep:      .byte   0       ; next scene step
+titleIndex:     .byte   0
+
+; Earth frames: the part of each images\level0_holeN.png that changed
+; from the frame before (generated, see build.bat)
+.include "titleHole1.asm"
+.include "titleHole2.asm"
+.include "titleHole3.asm"
 
 isSolidRow:     .byte   0       ; isSolid saves Y here
 pixelColor:     .byte   0       ; setPixel color (shifted for odd rows)
 pixelRow:       .byte   0       ; setPixel saves Y here
 
-platTimer:      .byte   0       ; ticks until the next platform move
+platTimer:      .byte   0       ; platform tick, PLAT_TICKS-1 .. 0 (moveObjects)
+
+; Per object state kept outside the level data (set by initObjects)
+OBJ_TABLE_SIZE  = 30            ; entries per obj* table (see imageConvert.py)
+.assert objX - objType = OBJ_TABLE_SIZE, error, "OBJ_TABLE_SIZE doesn't match the level data"
+objPhase:       .res    OBJ_TABLE_SIZE  ; tick the platform moves on
 objIndex:       .byte   0       ; object being processed
 platPixels:     .byte   0       ; pixels left to draw (drawObjRow)
 platColor:      .byte   0       ; color being drawn (drawObjRow)
+platMask:       .byte   0       ; nibble to keep (drawObjRow)
 platLead:       .byte   0       ; column being drawn (moveHPlat)
 platTrail:      .byte   0       ; column being erased (moveHPlat)
 platRider:      .byte   0       ; non-zero if the player rides this one
@@ -2869,3 +4701,13 @@ levelPage:
     .byte   >level4Data::levelData
     .byte   >level5Data::levelData
 LEVEL_COUNT = * - levelPage
+
+; Event handler of each level, indexed by levelId (the --id given to
+; imageConvert.py in build.bat). Ids without an entry get
+; defaultEventHandler. Keep the two tables in step
+;                       id: 0 level0 (title)    1 level1                2 level2                3 level3                4 level4                5 boss1
+levelHandlerLo: .lobytes    titleEvents,            defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
+levelHandlerHi: .hibytes    titleEvents,            defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
+levelHandlerEnd:
+LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
+.assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"

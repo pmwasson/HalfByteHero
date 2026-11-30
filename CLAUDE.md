@@ -28,8 +28,8 @@ falling off the bottom of a level goes deeper.
 - Run conversions through `cmd /c` with `>`: PowerShell's `>` writes a BOM
   that breaks ca65.
 - cl65's `-I` is for C only; assembler includes need `--asm-include-dir`.
-- After changing `scripts\imageConvert.py`, reconvert every level and check
-  the untouched levels' `.asm` output is byte identical.
+- After changing `scripts\imageConvert.py`, reconvert every level (and the
+  `--rect` frames) and check the untouched output is byte identical.
 - Assemble after every edit.
 
 ## Coding conventions (src/game.asm)
@@ -49,9 +49,10 @@ falling off the bottom of a level goes deeper.
 ## Engine design
 
 - **Display:** 60Hz double buffering. `gameLoop` per page: `readInput`,
-  `moveObjects`, `playerUpdate`, `checkObjects`, `updateScrollOffset`,
-  `drawScreen1/2`, `drawBulletWarnings`, `drawPlayer`, (`drawSpillFlash`
-  in debug), `waitVBL`, flip.
+  `moveObjects`, `playerUpdate`, `checkObjects`, `checkRegions`,
+  `updateTimers`, `processEvents`, `updateScrollOffset`, `drawScreen1/2`,
+  `drawBulletWarnings`, `drawActors`, `drawPlayer`, (`drawSpillFlash` in
+  debug), `waitVBL`, flip.
 - **background** (`$C00` bytes, page aligned, 128 columns wide, wrapping) is
   both the picture and the collision map. `drawScreen1/2` are unrolled
   copies (~10K cycles, ~57% of a frame).
@@ -62,7 +63,14 @@ falling off the bottom of a level goes deeper.
   Screen column = `playerXHi − scrollOffset`; that is `PLAYER_SCREEN_X`
   (20) unless the level is locked. Not drawn if off screen.
 - **Scrolling:** `scrollOffset = playerXHi − 20`, or the fixed
-  `levelScroll` column on a locked level.
+  `levelScroll` column on a locked level (`followColumn`). Camera pans
+  for handlers: `panCamera` (A = left column) slides one column every
+  `CAMERA_TICKS`=2 the short way round, then holds (`CAMERA_HOLD`);
+  `returnCamera` slides back to `followColumn` (recomputed each step)
+  then follows again. Each posts `EVT_CAMERA_DONE` (X = `CAMERA_PAN` /
+  `CAMERA_RETURN`) on arrival. `cameraMode` lives in
+  `updateScrollOffset`; `startLevel` resets it. The player isn't drawn
+  while off screen.
 - **Jump:** 8.8 fixed-point table (35 ticks) from `scripts/genjump.py`.
   `playerInit` starts standing if solid below, else falling (no coyote time),
   so levels can start in mid-air.
@@ -73,37 +81,148 @@ falling off the bottom of a level goes deeper.
   Keyboard: arrows move (held while any key is down), Return = respawn,
   Esc = quit to ProDOS, Space = next level (debug build only). The author
   does NOT want joystick/keyboard mode keys.
-- **Hooks:** `onJumpStart`, `onLanded`, `onHeadBump`, `advanceLevel`
-  (falling off the bottom; wraps to level 0), `onSpikeDeath`,
-  `onCrushDeath`, `respawnPlayer`, `checkpointReached`.
+- **Controls lock:** `lockInput` / `unlockInput` (`inputLocked` bit 7) for
+  handlers, e.g. a boss intro. Locked: `readInput` reports `inputState` = 0
+  and Return is ignored (Esc and Space still work); the player is drawn
+  and physics and platforms still apply, but drips and bullets wait
+  (`checkObjects` skips them: no movement, hits or sound) so a cutscene
+  is quiet. A bullet frozen inside its warning time would show a steady
+  (not flashing) warning pixel; no current cutscene has bullets. `unlockInput` sets
+  `inputState` = `INPUT_JUMP` so a jump held through the lock needs a new
+  press. `startLevel` unlocks. Drive animations with a timer re-armed on
+  each `EVT_TIMER`; an `EVT_TICK` (posted only while locked) was discussed
+  and deferred, maybe later.
+- **Hooks** (direct calls, sounds only): `onJumpStart`, `onLanded`,
+  `onHeadBump`. Everything else goes through events (below).
+- **Player active:** `playerActive` bit 7. `killPlayer` (A = `DEATH_*`) and
+  `fellOff` (leaves `playerYHi` = 48) clear it and post an event; while
+  clear the player isn't updated, drawn, pushed or touching anything
+  (`playerInSpan` and the touch checks test it), and a second death is
+  ignored. `playerInit` (respawn, new level) sets it.
 - **random:** 8-bit Galois LFSR (poly `$1D`, seed `$A5`); same sequence
   every run.
+
+## Events
+
+- `postEvent` (A = `EVT_*`, X, Y = parameters) into an 8-slot ring buffer
+  (`eventId/X/Y`, `eventHead/Tail`, holds 7; full = dropped, counted in
+  `droppedEvents` in debug). `processEvents` runs once per tick before
+  drawing and calls `jmp (eventHandler)` with A/X/Y until the queue is
+  empty (handlers may post more; same tick).
+- Each level's header `levelId` (from `--id N` in `build.bat`) indexes
+  `levelHandlerLo/Hi` (next to `levelPage`); missing ids get
+  `defaultEventHandler`. `startLevel` empties the queue, stops the timers,
+  unlocks the controls, sets `eventHandler` and posts `EVT_LEVEL_START`, so
+  handlers can call it.
+- Level handlers handle what they want and `jmp defaultEventHandler` for
+  the rest (A/X/Y unchanged). Examples: `boss1Events` (switch →
+  `clearColor` + `SND_SWITCH`), `titleEvents` (title tune).
+
+| Event | X | Y | Default |
+| --- | --- | --- | --- |
+| `EVT_LEVEL_START` 0 | levelId | | nothing |
+| `EVT_LEVEL_END` 1 | | | `advanceLevel` (level sound, next level, wraps to 0); Space cheat posts it |
+| `EVT_FALL_OFF` 2 | column | | posts `EVT_LEVEL_END` |
+| `EVT_PLAYER_DEATH` 3 | `DEATH_SPIKE/CRUSH/DRIP/BULLET/KEY` | | death sound (not for KEY = Return), `respawnPlayer` |
+| `EVT_CHECKPOINT` 4 | object | | checkpoint sound |
+| `EVT_SWITCH` 5 | object | `SWITCH_TOP/BELOW/SIDE` | nothing (acts as background) |
+| `EVT_TIMER` 6 | timer | | `TUNE_TIMER` (0): `tuneTimer` (next note); others nothing |
+| `EVT_SOUND_END` 7 | `SND_*` | | nothing (not posted when a sound is replaced) |
+| `EVT_TUNE_END` 8 | `TUNE_*` | | nothing (posted after the last note + gap) |
+| `EVT_REGION` 9 | region slot | | nothing (player entered it; once until they leave) |
+| `EVT_CAMERA_DONE` 10 | `CAMERA_PAN` / `CAMERA_RETURN` | | nothing (pan arrived / back on the player) |
+
+- Timers: `startTimer` (X = 0..3, A/Y = 16-bit ticks, 0 stops),
+  `updateTimers` posts `EVT_TIMER` at 0.
+- Helpers for handlers: `clearColor` (A), `respawnPlayer`, `startLevel`,
+  `advanceLevel`, `playSound`, `playNote`, `playTune` (A = `TUNE_*`),
+  `lockInput` / `unlockInput`, `startTimer` (use timers 1–3 alongside
+  tunes), `setRegion` / `clearRegion`, `copyRect`, `copyArea`, actors,
+  `panCamera` / `returnCamera`.
+- **Friends** (generic, used by title and boss): `addFriend` (X = column,
+  Y = standing row, A = color; returns X = index) uses actors
+  0..friendCount-1. A handler calls `updateFriends` every `FRIEND_TICKS`
+  on its own timer; it returns A = friends not gone (Z = none left, stop
+  the timer). States `FRIEND_HOP` (random rest/height, `SND_HOP` on
+  takeoff via `hopChirp`; `friendStopHops` bit 7 → stand once landed),
+  `STAND`, `FALL` (gone below row 47), `CHEER` (`cheerProfile` from
+  `friendHopPos` = 0: 3 quick hops, bit 7 = chirp, $FF → `RUN`), `RUN`
+  (a column right per step, gone off screen), `GONE`. `startLevel` clears
+  `friendCount` and `friendStopHops`.
+- **Actors:** `actorX/Y/Color` (8, `ACTOR_HIDDEN` = $FF) drawn over the
+  screen by `drawActors` with `plotColor` (screen only: not solid, never
+  change the level). Handlers move them. `startLevel` hides them.
+- **Regions:** `setRegion` (X = slot 0–1, Y = `REGION_*` rectangle from
+  `regionDefLeft/Right/Top/Bottom`, inclusive, no wrap). `checkRegions`
+  posts `EVT_REGION` on entry, re-arms on leaving; skipped while the
+  player is inactive. `startLevel` clears them.
+- **copyRect** (X = `RECT_*`): copies art (`rectSrcLo/Hi`, `rectX/Y`,
+  `rectWidth`, `rectHeight` in pixel rows) onto the background; rectY and
+  height must be even (byte copy). Source = `imageConvert.py --rect`
+  output (see Art rectangles). Uses `screenPtr` as the source (free
+  outside drawing). Permanent until the level restarts. Fast path when
+  the rectangle doesn't wrap past column 127 (~16 cycles/byte; 364
+  bytes ≈ 6K cycles), else ~48 cycles/byte.
+- **copyArea** (`areaSrcX/Y`, `areaDstX/Y`, `areaW`, `areaH` even):
+  background → background (art parked off screen on a locked level), no
+  wrap, ~16 cycles/byte. (A keep-the-bottom-row option was removed once
+  the boss art was made byte aligned.)
+- **Title scene** (`titleEvents`, timers 1 friends / 2 script, region
+  slot 0, camera pan): tune; 4 friend actors hop randomly via `random`:
+  each rests
+  `HOP_WAIT_MIN` + (`random` & `HOP_WAIT_RANDOM`) steps (8–70 ticks),
+  then hops 1/2/2/3 rows (`hopStart` by `random & 3`, `hopProfile`
+  entries end with 0), `SND_HOP` on takeoff if on screen
+  (`playSoundIfIdle`). The LFSR always starts the same, so the pattern
+  repeats each boot; `REGION_TITLE` → lock,
+  pan, 2 s of hopping, friends land, 3 earth frames (`copyRect` + a long sad note each: G5 Eb5
+  C5 falling C minor, `titleFramePitch/Note/Delay` 124,158,189 /
+  28,28,44 / 32,32,52 ticks), friends fall one
+  by one left to right (note each), unlock when all gone; the player
+  jumps in (fall off → level 1). All positions/colors/timing/art are in
+  the `title*` and `regionDef*` tables; hole frame rectangles are in
+  `build.bat`. New art (author's): `level0.png` (closed) and
+  `level0_hole1..3.png` exported from Aseprite layers (the `.ase` stays
+  out of the build by request: use the PNGs). Frames = smallest
+  rectangle of change from the previous frame: (75,26) 21×22, then
+  (73,20) 26×28 twice (frame 2 adds flying gray debris, frame 3 clears
+  it). Friends on row 31 at 83/86/88/91 (mound top row 32, columns
+  79–92); region (72,31)–(75,34) (moved there so the hopping friends
+  are visible on the way). The scene pans the camera to
+  `TITLE_CAMERA_X`=66 (shows 66–105) while the friends keep hopping; on
+  `EVT_CAMERA_DONE` it waits `TITLE_FIRST_DELAY`=120 ticks (2 s, author's
+  request) of hopping, then the first earth frame sets `titleStopHops`
+  (friends stand once they land). On unlock it pans back
+  (`returnCamera`).
 
 ## Levels
 
 - Each level is `$D00` bytes: `.align 256`, `levelData:` header page,
   `.align 256`, `background:`, `levelDataEnd:` (asserted).
 - Header: `levelBgColor`, `levelSpikeColor`, `levelStartX/Y`, `levelScroll`
-  (`$FF` = scroll), `objCount`, then 8 tables (`objType`, `objX`, `objY`,
-  `objWidth`, `objColor`, `objMin`, `objMax`, `objDir`) of
-  `OBJ_TABLE_SIZE = 30` entries each = 246 bytes. 30 rather than 31 leaves
-  10 bytes for new header state; add new bytes after `levelScroll`.
+  (`$FF` = scroll), `levelId`, `objCount`, then 8 tables (`objType`, `objX`,
+  `objY`, `objWidth`, `objColor`, `objMin`, `objMax`, `objDir`) of
+  `OBJ_TABLE_SIZE = 30` entries each = 247 bytes. 9 bytes left for new
+  header state; add new bytes after `levelId`.
 - The active level is `level0.asm` included unscoped (global labels).
   Stored levels are included inside `.proc levelNData`, listed in
   `levelPage` (gives `LEVEL_COUNT`). `startLevel(A)` → `copyLevel` →
-  `initObjects` → player start → `playerInit`.
+  reset queue/timers, pick handler → `initObjects` → player start →
+  `playerInit` → post `EVT_LEVEL_START`.
 - Order: level0 (title page), level1–level4, level5 = `boss1.png`.
-  The boss level's dark green spike color is intentional.
-- **Add a level:** PNG in `images\`, a line in `build.bat`, a
-  `.proc levelNData` include and a `levelPage` entry in `game.asm`.
-- **Memory:** the binary loads at `$2000`, ~26.9K, ending near `$8906`.
-  ~13.8K free below ProDOS (`$BF00`), about 4 more levels. If it runs out:
+  Ids currently equal that order (0–5). The boss level's dark green spike
+  color is intentional.
+- **Add a level:** PNG in `images\`, a line in `build.bat` with a new
+  unique `--id`, a `.proc levelNData` include and a `levelPage` entry in
+  `game.asm`, and a `levelHandlerLo/Hi` entry for its id.
+- **Memory:** the binary loads at `$2000`, ~29.5K (`$7612`), ending at
+  `$9611`. ~10.2K free below ProDOS (`$BF00`), about 3 more levels. If it runs out:
   load levels from disk (one file, `SET_MARK` to level × `$D00`), and/or RLE
   compress (~800 bytes/level estimated).
 
 ## Level PNG format (scripts/imageConvert.py --level)
 
-128×48 indexed PNG, 19-entry palette: 0–15 the lo-res colors in Apple
+Drawn in Aseprite. 128×48 indexed PNG, 19-entry palette: 0–15 the lo-res colors in Apple
 order, 16 MARK chartreuse (128,255,0), 17 PATH cyan (0,255,255),
 18 PATH2 rose (255,0,128).
 
@@ -114,11 +233,11 @@ neighbors). White blobs are ordinary pixels. Not directly on a spike.
 
 | Shape | Meaning |
 | --- | --- |
-| 1 pixel | spike color = pixel to its left; becomes a spike (exactly one) |
+| 1 pixel | spike color = pixel to its left; becomes a spike (exactly one that isn't a switch end) |
+| two 1 pixel markers, 2 apart in a row or column | switch: the pixel between is the switch color (not white, background or spike); becomes 3 solid pixels. A lone pixel 2 from two others is an error |
 | 2×2 | background color = pixel left of its top left (exactly one) |
 | 1w×2h | checkpoint: bottom 2 pixels of a column ≥3 tall on solid ground |
 | 2w×1h | crumbling ledge: 2 end pixels of a 1-high row ≥3 wide |
-| 3×3 ring | switch: center pixel is the switch color |
 | 3×3 L (left column + bottom row) | lock the screen; L's middle column = screen column 20 (at most one; start must be on that screen) |
 
 **Paths** (PATH and PATH2 behave the same; alternate them so paths can
@@ -137,20 +256,35 @@ touch). Fill the pixels the object sweeps but doesn't start on:
   same 1-pixel-high rule.
 - More than 30 objects is an error.
 
-Picture mode (no `--level`, e.g. `title.png`) keeps the old palette where
-gray 2 = gray 1; don't change it.
+## Art rectangles (scripts/imageConvert.py --rect)
+
+`--rect X Y W H --label name input.png` (stdout) grabs a W×H rectangle
+for `copyRect`: exact Apple colors only (markers are an error), Y and H
+even. Emits `NAME_X/_Y/_WIDTH/_HEIGHT` (label → UPPER_SNAKE, e.g.
+`titleHole1` → `TITLE_HOLE1_X`) and `name:` with H/2 rows of W bytes
+(byte = 2 rows, low nibble top). The coordinates live only in
+`build.bat`; game.asm's `rect*` tables use the constants. Title frames:
+`images\level0_hole1..3.png` = full copies of level0 with the hole
+opening, each rectangle = what changed since the previous frame (no
+auto-detection, by request). The old picture mode was removed (author
+deleted `title.png`).
 
 ## Objects
 
 Types: `OBJ_NONE=0`, `HPLAT=1`, `VPLAT=2`, `CHECKPOINT=3`, `LEDGE=4`,
-`DRIP=5`, `BULLET=6`, `SWITCH=7`. `moveObjects` moves all platforms
-together every `PLAT_TICKS=12` ticks; `checkObjects` dispatches the rest.
+`DRIP=5`, `BULLET=6`, `SWITCH=7`. Each platform moves once every
+`PLAT_TICKS=12` ticks, on the tick given by `objPhase` = starting row mod
+12 (a 30-byte table in game memory, set by `initObjects`), so the drawing
+is spread over frames and platforms starting in the same row stay in
+step. `checkObjects` dispatches the rest. Staggering plus the fast
+`drawObjRow` (~36 cycles/pixel) fixed level2's dropped frames (11
+platforms; tested).
 
 - **Platforms:** carry riders (`checkRider`), push the player, crush if no
   room. Horizontal moves erase 1 pixel and draw 1; vertical moves erase and
   redraw a row (`drawObjRow`).
 - **Checkpoint:** solid column; touching it sets the respawn point, removes
-  it, calls `checkpointReached`.
+  it, posts `EVT_CHECKPOINT`.
 - **Crumbling ledge:** stepping on it starts a timer: white `LEDGE_FLASH=4`,
   own color `LEDGE_SOLID=36`, white `LEDGE_WARN=20`, gone, then reappears
   (silently, on purpose) when the player isn't in its span.
@@ -162,10 +296,15 @@ together every `PLAT_TICKS=12` ticks; `checkObjects` dispatches the rest.
   `random & $3F`. For the last `BULLET_WARN=30` ticks before firing, a white
   pixel flashes at the start (screen overlay, not solid). Spike color kills,
   other colors push (crush if blocked).
-- **Switch:** solid 3×3 block. Touching it removes that color everywhere
-  (all background pages, ~5 frame pause, accepted) and every object of
-  that color, and makes the switch center the respawn point (the change
-  can't be undone).
+- **Switch:** 3 solid background pixels, horizontal (`objWidth` 3) or
+  vertical (`objWidth` 1); `objMax` = height, `objMin` = pressed latch.
+  `checkSwitch` presses it when the player stands on it (incl. landing,
+  walking onto it), head bumps it (`bumpHead`) or walks/jumps into its side
+  (`bumpSideX/Y` from `playerMoveX`); just being beside/under it doesn't
+  count (author's choice). Posts `EVT_SWITCH` once; the latch clears when
+  none of the player's 4 neighbors is part of it. What it does is up to
+  the level handler; `clearColor` removes a color everywhere (~5 frame
+  pause, accepted) plus that color's objects.
 
 ## Sound
 
@@ -175,10 +314,10 @@ the slide. `playSound` replaces, `playSoundIfIdle` only plays if silent or
 the same sound. Keep pitch ≤ ~200 so VBL latency stays low.
 
 ```
-;   jump land ride crack crumble death checkpoint bump level drip pew switch
-soundPitchTable: 40,120,180,30,60,100,80,150,180,35,20,200
-soundSlideTable: <-2,8,0,6,10,6,<-4,10,<-8,<-6,8,<-5
-soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36
+;   jump land ride crack crumble death checkpoint bump level drip pew switch hop bubble
+soundPitchTable: 40,120,180,30,60,100,80,150,180,35,20,200,50,150
+soundSlideTable: <-2,8,0,6,10,6,<-4,10,<-8,<-6,8,<-5,<-6,<-12
+soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
 ```
 
 - "Progress" sounds rise, "bad" sounds fall. Checkpoint and level should
@@ -187,6 +326,57 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36
   unless asked.
 - Ride only ticks when platforms actually move. Drip/objectSound play only
   if the object is on screen; pew plays if any part of the path is.
+- `playNote` (A = pitch, X = ticks, no slide, `soundId` = `SND_NOTE` $FF)
+  plays a plain tone. pitch ≈ (1020484 / (2 × Hz) − 30) / 5; pitch ≤ ~200
+  means the lowest note is ~B4.
+- **Tunes:** `playTune` (A = `TUNE_*` = index of the first note in the
+  shared `tunePitch` / `tuneTicks` tables; each tune ends with a 0 length).
+  One tune at a time, on `TUNE_TIMER` = timer 0: each note plays for its
+  length, the next starts after length + `TUNE_GAP`=4.
+  `defaultEventHandler` advances it (`tuneTimer`), so level handlers just
+  pass `EVT_TIMER` on; `EVT_TUNE_END` (X = `TUNE_*`) at the end
+  (`tunePlaying` guards against a stray timer 0). A sound effect cuts a
+  note but the tune keeps time; `startLevel` stops it. Add a tune: append
+  notes + a 0 to both tables, `TUNE_X` = index of its first note.
+- Tunes so far: `TUNE_TITLE` = 0, `TUNE_BOSS` = 5 (index of first note).
+- **Title tune:** `TUNE_TITLE` = C5 E5 G5 C6 (189,149,124,92 /
+  8,8,8,24), played by `titleEvents` (level 0's handler) every time level
+  0 starts. Controls stay live on purpose (the author likes moving to it).
+- **Boss intro** (`boss1Events` / `bossRise`, timer 1): lock; after
+  `BOSS_RISE_DELAY`=60 the slime boss rises out of the ooze in
+  `BOSS_BYTE_ROWS`=10 steps of `BOSS_RISE_TICKS`=6: step k copies the top
+  k byte rows of the copy of him at columns 70–96 (64 to the right, off
+  the locked screen; boss1.png has him blank at 6–32 × 16–35) to the
+  bottom of his area with `copyArea`. The author redrew him to rows
+  16–35 (whole bytes) with the ooze top at row 36, so no nibble work is
+  needed. Each step plays `SND_BUBBLE` with `soundPitch` set to
+  `BUBBLE_PITCH`=120 + (`random` & `BUBBLE_RANDOM`=$3F). When risen:
+  `playTune(TUNE_BOSS)` = G5 F#5 F5 C#5 (124,132,140,178 / 12,12,12,40:
+  chromatic creep down then a tritone drop); the controls unlock on its
+  `EVT_TUNE_END`, not when he's up. `BOSS_SONG_DELAY`=90 ticks (1.5 s)
+  between the last rise step and the tune (author's request: only the
+  rising should be heard). Caged friend (aqua, `BOSS_FRIEND_X/Y` = 36,30,
+  removed from boss1.png and made friend 0): stands during the intro,
+  hops (timer 2) after the unlock; cage interior rows 27–30 fits the
+  3-row hop. Switch (`bossSwitch`) starts the outro, controls locked
+  throughout: `clearColor` (opens the cage), `lockInput`,
+  `removeObjects(OBJ_DRIP)` (drips gone for good: easy way back),
+  `SND_SWITCH`, respawn = the player's position (so dying can't skip the
+  platform ride back), friend stands. `bossPhase` (`BOSS_PHASE_INTRO /
+  SINK / SONG / CHEER`) drives timer 1 (`bossStep`): after
+  `BOSS_SINK_DELAY`=36 (the switch sound) `bossSink` = the rise in
+  reverse with the same bubbles (each step copies the rows left plus the
+  blank rows 14–15 above the copy to erase; those must stay blank);
+  `BOSS_OUTRO_DELAY`=60; `TUNE_TITLE` (the happy tune; its
+  `EVT_TUNE_END` → CHEER phase, while `TUNE_BOSS`'s end = intro unlock);
+  60 more; the friend cheers and runs off; `bossFriendStep` unlocks when
+  he's gone. `bossShow` = the shared copy + bubble. Simulated: each sink
+  step equals the matching rise step, area blank at the end.
+- **removeObjects** (A = `OBJ_*`): erases every row object of that type
+  from the background and sets it to `OBJ_NONE` (not checkpoints).
+  Verified by a pixel
+  simulation: the last frame = the copy pasted in place, nothing else
+  changes.
 
 ## Debug build
 
@@ -197,17 +387,18 @@ enables:
 - `checkFrameTime` (start of `waitVBL`): detects a frame that didn't fit
   (IIe/IIgs already in vertical blank, or the IIc VBL flag already set),
   counts `missedFrames` (stops at 255) and flashes a white pixel at screen
-  (0,0) for 8 frames. Switch presses and level starts are expected spills.
+  (0,0) for 8 frames. `clearColor` and level starts are expected spills.
+- `droppedEvents`: events lost to a full queue (stops at 255).
 
 ## Open items
 
-- **level2 misses the frame rate** on platform move frames: 11 platforms
-  all move on the same tick, and `drawObjRow` calls `setPixel` per pixel
-  (~95 cycles each, ~6K cycles total). Proposed fix (not yet approved):
-  a faster `drawObjRow` that computes the row pointer, nibble and shifted
-  color once per row (~20 cycles/pixel). Fallback: stagger platforms across
-  ticks (desyncs platforms meant to move together).
 - `respawnPlayer` has a TODO to lose a life.
+- level4 (the bullet test level) will be redesigned by the author. Its
+  scrolling looks choppier (no dropped frames). Likely cause: long
+  horizontal floors give no motion cue and the 1-pixel vertical walls jump
+  their whole width each step; maybe NTSC edge fringing on gray/light
+  blue. Untested ideas: AppleWin RGB vs TV mode, a black background copy;
+  art fix = thicker or irregular walls, background detail.
 - Not done / offered: seed `random` from the first input; migrate
   `images/test.png` (not in the build).
 - Declined by the author: per-platform speeds; joystick/keyboard mode keys.
