@@ -5,11 +5,13 @@ cd ..\build
 ::---------------------------------------------------------------------------
 :: --id is each level's unique id (picks its event handler: levelHandlerLo/Hi in game.asm)
 python3 ..\scripts\imageConvert.py --level --id 0 ..\images\level0.png level0.png >  ..\build\level0.asm  || exit
-python3 ..\scripts\imageConvert.py --level --id 1 ..\images\level1.png level1.png >  ..\build\level1.asm  || exit
-python3 ..\scripts\imageConvert.py --level --id 2 ..\images\level2.png level2.png >  ..\build\level2.asm  || exit
-python3 ..\scripts\imageConvert.py --level --id 3 ..\images\level3.png level3.png >  ..\build\level3.asm  || exit
-python3 ..\scripts\imageConvert.py --level --id 4 ..\images\level4.png level4.png >  ..\build\level4.asm  || exit
-python3 ..\scripts\imageConvert.py --level --id 5 ..\images\boss1.png boss1.png >  ..\build\boss1.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 1 ..\images\level_warp.png level_warp.png >  ..\build\level_warp.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 2 ..\images\level_blue_1.png level_blue_1.png >  ..\build\level_blue_1.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 3 ..\images\level_purple_1.png level_purple_1.png >  ..\build\level_purple_1.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 4 ..\images\level_green_1.png level_green_1.png >  ..\build\level_green_1.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 5 ..\images\level_green_2.png level_green_2.png >  ..\build\level_green_2.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 6 ..\images\level_yellow_1.png level_yellow_1.png >  ..\build\level_yellow_1.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 7 ..\images\level_green_boss.png level_green_boss.png >  ..\build\level_green_boss.asm  || exit
 
 :: Title animation frames (copies of level0 with the hole opening): --rect X Y W H
 :: grabs the part that changed from the frame before (Y and H even) for copyRect

@@ -198,6 +198,32 @@ planned, so the player must not follow the friend out.
   (friends stand once they land). On unlock it pans back
   (`returnCamera`).
 
+- **Friend colors per world** (`FRIEND_*_WORLD`, used by the title, warp
+  and boss tables; need not match the world): green = aqua $E, blue =
+  orange $9, purple = pink $B, yellow = yellow $D. Title/warp order
+  left to right: green, blue, purple, yellow world.
+- **Warp scene** (`warpEvents`, timer 1): only the first time level_warp
+  starts in a game (`warpVisited` bit 7), the 4 friends (title colors and
+  order) appear on `WARP_FRIEND_Y`=35 at columns 5/15/25/35 above the
+  4-wide holes (3–6, 13–16, 23–26, 33–36), stand `WARP_FALL_DELAY`=30
+  ticks (1/2 s), then fall (`FRIEND_FALL`, gone below row 47).
+  `EVT_FALL_OFF` (`warpFallOff`) picks the next level by column:
+  0–9 green_1, 10–19 blue_1, 20–29 purple_1, 30+ yellow_1 (`warpLevel`,
+  `WARP_HOLE_WIDTH`=10), with `SND_LEVEL`. The `LEVEL_*` constants
+  (`LEVEL_GREEN_1`, …) are defined in `levelPage`.
+- **levelNext** (next to `levelPage`, one entry per level, asserted):
+  the level `advanceLevel` goes to (falling off by default, the Space
+  cheat). green_1 → green_2 → green_boss; bosses → warp; others in
+  order for now (yellow_1 → green_boss).
+- **Beaten worlds:** `bossesDefeated` (`DEFEATED_GREEN/BLUE/PURPLE/YELLOW`
+  = $01/$02/$04/$08, hole order, `warpHoleBit`); `bossSwitch` sets
+  green. Each warp start fills every beaten hole: `copyArea` of its 10
+  columns from +`WARP_FILL_SRC`=64, rows `WARP_FILL_Y`=38–47, and adds its
+  friend hopping (`FRIEND_HOP`, title style) at `warpFriendX`, row
+  `WARP_HOP_Y`=37. `gameStart` clears it. `warpFriendX/Color` tables.
+- **gameStart** (called by `main`): resets whole-game state (so far
+  `warpVisited`, `bossesDefeated`) and starts level 0. Call it to restart the game.
+
 ## Levels
 
 - Each level is `$D00` bytes: `.align 256`, `levelData:` header page,
@@ -212,14 +238,18 @@ planned, so the player must not follow the friend out.
   `levelPage` (gives `LEVEL_COUNT`). `startLevel(A)` → `copyLevel` →
   reset queue/timers, pick handler → `initObjects` → player start →
   `playerInit` → post `EVT_LEVEL_START`.
-- Order: level0 (title page), level1–level4, level5 = `boss1.png`.
-  Ids currently equal that order (0–5). The boss level's dark green spike
-  color is intentional.
+- Order (= ids 0–7): 0 `level0` (title page), 1 `level_warp` (pick a
+  world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
+  5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`. Procs are
+  `level0Data`, `levelWarpData`, `levelBlue1Data`, … Worlds: each has a
+  friend whose color matches the world, 2–4 levels + a boss (planned).
+  The boss level's dark green spike color is intentional.
 - **Add a level:** PNG in `images\`, a line in `build.bat` with a new
   unique `--id`, a `.proc levelNData` include and a `levelPage` entry in
   `game.asm`, and a `levelHandlerLo/Hi` entry for its id.
-- **Memory:** the binary loads at `$2000`, ~29.5K (`$7612`), ending at
-  `$9611`. ~10.2K free below ProDOS (`$BF00`), about 3 more levels. If it runs out:
+- **Memory:** the binary loads at `$2000`, ~36.3K (37210 bytes incl. the
+  header), ending around `$B156`. ~3.4K free below ProDOS (`$BF00`):
+  room for 1 more level at most. If it runs out:
   load levels from disk (one file, `SET_MARK` to level × `$D00`), and/or RLE
   compress (~800 bytes/level estimated).
 
@@ -280,7 +310,7 @@ Types: `OBJ_NONE=0`, `HPLAT=1`, `VPLAT=2`, `CHECKPOINT=3`, `LEDGE=4`,
 12 (a 30-byte table in game memory, set by `initObjects`), so the drawing
 is spread over frames and platforms starting in the same row stay in
 step. `checkObjects` dispatches the rest. Staggering plus the fast
-`drawObjRow` (~36 cycles/pixel) fixed level2's dropped frames (11
+`drawObjRow` (~36 cycles/pixel) fixed level2's (now level_purple_1) dropped frames (11
 platforms; tested).
 
 - **Platforms:** carry riders (`checkRider`), push the player, crush if no
@@ -349,7 +379,7 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
   `BOSS_RISE_DELAY`=60 the slime boss rises out of the ooze in
   `BOSS_BYTE_ROWS`=10 steps of `BOSS_RISE_TICKS`=6: step k copies the top
   k byte rows of the copy of him at columns 70–96 (64 to the right, off
-  the locked screen; boss1.png has him blank at 6–32 × 16–35) to the
+  the locked screen; level_green_boss.png has him blank at 6–32 × 16–35) to the
   bottom of his area with `copyArea`. The author redrew him to rows
   16–35 (whole bytes) with the ooze top at row 36, so no nibble work is
   needed. Each step plays `SND_BUBBLE` with `soundPitch` set to
@@ -359,7 +389,7 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
   `EVT_TUNE_END`, not when he's up. `BOSS_SONG_DELAY`=90 ticks (1.5 s)
   between the last rise step and the tune (author's request: only the
   rising should be heard). Caged friend (aqua, `BOSS_FRIEND_X/Y` = 36,30,
-  removed from boss1.png and made friend 0): stands during the intro,
+  removed from level_green_boss.png and made friend 0): stands during the intro,
   hops (timer 2) after the unlock; cage interior rows 27–30 fits the
   3-row hop. Switch (`bossSwitch`) starts the outro, controls locked
   throughout: `clearColor` (opens the cage), `lockInput`,
@@ -400,7 +430,7 @@ enables:
 ## Open items
 
 - `respawnPlayer` has a TODO to lose a life.
-- level4 (the bullet test level) will be redesigned by the author. Its
+- level_yellow_1 (ex level4, the bullet test level) will be redesigned by the author. Its
   scrolling looks choppier (no dropped frames). Likely cause: long
   horizontal floors give no motion cue and the 1-pixel vertical walls jump
   their whole width each step; maybe NTSC edge fringing on gray/light

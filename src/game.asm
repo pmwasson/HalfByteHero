@@ -23,8 +23,7 @@ DEBUG               = 1
     jsr     initMachine
     jsr     detectJoystick
 
-    lda     #0                  ; level 0 is the title page
-    jsr     startLevel
+    jsr     gameStart
 
     ; Fill page 2 first so the first frame shown isn't garbage
     jsr     updateScrollOffset
@@ -39,6 +38,24 @@ DEBUG               = 1
     lda     #$00                ; draw page 1 first
     sta     screenPage
     jmp     gameLoop
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; gameStart
+;
+; Reset the state that lasts for a whole game (not per level), then start
+; level 0 (the title page). Called once at boot; call it again to restart
+; the game (not an option yet)
+;-----------------------------------------------------------------------------
+
+.proc   gameStart
+
+    lda     #0
+    sta     warpVisited         ; warp: friends fall in the first time
+    sta     bossesDefeated      ; warp: no holes filled in
+    lda     #LEVEL_TITLE        ; level 0 is the title page
+    jmp     startLevel          ; tail call
 
 .endproc
 
@@ -3149,20 +3166,15 @@ done:
 ;-----------------------------------------------------------------------------
 ; advanceLevel
 ;
-; Start the next level (after the last level, back to level 0) with the
-; level sound. The default for EVT_LEVEL_END
+; Start the next level (levelNext of the current one) with the level
+; sound. The default for EVT_LEVEL_END
 ;-----------------------------------------------------------------------------
 
 .proc   advanceLevel
     lda     #SND_LEVEL
     jsr     playSound
     ldx     currentLevel
-    inx
-    cpx     #LEVEL_COUNT
-    bcc     start
-    ldx     #0
-start:
-    txa
+    lda     levelNext,x
     jmp     startLevel          ; tail call
 .endproc
 
@@ -3633,6 +3645,13 @@ HOP_WAIT_MIN        = 4         ; friend steps resting between hops: MIN +
 HOP_WAIT_RANDOM     = $1F       ;   (random & RANDOM), 8..70 ticks
 .assert HOP_WAIT_MIN >= 1, error, "HOP_WAIT_MIN must be at least 1"
 
+; Each world's friend color (the same friend on the title, warp and boss;
+; need not match the world)
+FRIEND_GREEN_WORLD  = $E        ; aqua
+FRIEND_BLUE_WORLD   = $9        ; orange
+FRIEND_PURPLE_WORLD = $B        ; pink
+FRIEND_YELLOW_WORLD = $D        ; yellow
+
 FRIEND_HOP          = 0         ; friendState values
 FRIEND_STAND        = 1
 FRIEND_FALL         = 2
@@ -4042,7 +4061,7 @@ BOSS_TIMER          = 1         ; timer for the boss steps (0 is the tune)
 BOSS_FRIEND_TIMER   = 2         ; friend steps
 BOSS_FRIEND_X       = 36        ; the caged friend (aqua), standing row
 BOSS_FRIEND_Y       = 30
-BOSS_FRIEND_COLOR   = $E
+BOSS_FRIEND_COLOR   = FRIEND_GREEN_WORLD
 BOSS_FRIEND         = 0         ; his friend index
 BOSS_SINK_DELAY     = 36        ; ticks from the switch to sinking (the
                                 ; length of SND_SWITCH)
@@ -4168,6 +4187,9 @@ cheer:
 ; the player is now, the friend lands; once the switch sound is over the
 ; boss sinks
 .proc   bossSwitch
+    lda     bossesDefeated      ; beaten: the warp's green hole fills in
+    ora     #DEFEATED_GREEN
+    sta     bossesDefeated
     lda     objColor,x
     jsr     clearColor
     jsr     lockInput
@@ -4270,6 +4292,161 @@ timer:
     ldx     #BOSS_TIMER
     ldy     #0
     jmp     startTimer          ; tail call
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; warpEvents
+;
+; Event handler for level_warp (pick a world). The first time it starts in
+; a game (warpVisited bit 7 clear; gameStart clears it), Nibble's friends
+; appear on row WARP_FRIEND_Y above the 4 holes and fall straight down
+; them (FRIEND_FALL, WARP_FRIEND_TIMER), gone once below the playfield.
+; Later visits show no friends. Positions/colors: warpFriend* tables
+;-----------------------------------------------------------------------------
+
+WARP_FRIEND_TIMER   = 1         ; timer (0 is the tune)
+WARP_FALL_DELAY     = 30        ; ticks (1/2 sec) shown on row WARP_FRIEND_Y
+                                ; before they fall
+
+.proc   warpEvents
+
+    cmp     #EVT_LEVEL_START
+    bne     notStart
+    jmp     warpInit            ; tail call
+notStart:
+    cmp     #EVT_FALL_OFF
+    bne     notFall
+    jmp     warpFallOff         ; tail call
+notFall:
+    cmp     #EVT_TIMER
+    bne     default
+    cpx     #WARP_FRIEND_TIMER
+    bne     default
+    jmp     warpFriendStep      ; tail call
+default:
+    jmp     defaultEventHandler ; tail call
+
+.endproc
+
+; EVT_FALL_OFF (X = column): the hole picks the world. Columns 0-9, 10-19,
+; 20-29 and 30+ go to warpLevel entries 0..3 (level sound, like
+; advanceLevel)
+.proc   warpFallOff
+
+    txa
+    ldy     #0
+loop:
+    cmp     #WARP_HOLE_WIDTH
+    bcc     found
+    sbc     #WARP_HOLE_WIDTH    ; (carry set)
+    iny
+    cpy     #WARP_HOLES-1
+    bcc     loop                ; the last entry takes the rest
+found:
+    lda     warpLevel,y
+    sta     warpIndex
+    lda     #SND_LEVEL
+    jsr     playSound
+    lda     warpIndex
+    jmp     startLevel          ; tail call
+
+.endproc
+
+; Level start: fill in the holes of the beaten worlds (copy columns +64,
+; rows WARP_FILL_Y..47) with their friend hopping on top; on the first
+; visit, the friends start falling
+.proc   warpInit
+
+    ldy     #0
+filledLoop:
+    sty     warpIndex
+    lda     warpHoleBit,y
+    and     bossesDefeated
+    beq     nextHole            ; not beaten: still open
+    tya                         ; left column = hole * WARP_HOLE_WIDTH
+    asl
+    asl
+    adc     warpIndex           ; * 5 (carry clear: small)
+    asl                         ; * 10
+    .assert WARP_HOLE_WIDTH = 10, error, "warpInit multiplies by 10"
+    sta     areaDstX
+    adc     #WARP_FILL_SRC      ; (carry clear)
+    sta     areaSrcX
+    lda     #WARP_FILL_Y
+    sta     areaSrcY
+    sta     areaDstY
+    lda     #WARP_HOLE_WIDTH
+    sta     areaW
+    lda     #PLAYFIELD_HEIGHT-WARP_FILL_Y
+    sta     areaH
+    jsr     copyArea
+    ldy     warpIndex           ; its friend, hopping on top
+    lda     warpFriendColor,y
+    ldx     warpFriendX,y
+    ldy     #WARP_HOP_Y
+    jsr     addFriend
+    ldy     warpIndex
+nextHole:
+    iny
+    cpy     #WARP_HOLES
+    bcc     filledLoop
+
+    bit     warpVisited
+    bmi     startFriends        ; seen them fall already
+    lda     #$80
+    sta     warpVisited
+    ldy     #0
+loop:
+    sty     warpIndex
+    lda     warpFriendColor,y
+    ldx     warpFriendX,y
+    ldy     #WARP_FRIEND_Y
+    jsr     addFriend           ; X = its index
+    lda     #FRIEND_STAND       ; still until the delay is up
+    sta     friendState,x
+    ldy     warpIndex
+    iny
+    cpy     #WARP_FRIENDS
+    bcc     loop
+startFriends:
+    lda     friendCount
+    beq     done                ; no friends here
+    lda     #WARP_FALL_DELAY
+    ldx     #WARP_FRIEND_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+done:
+    rts
+
+.endproc
+
+; WARP_FRIEND_TIMER: the first time (delay up) standing friends start to
+; fall; move the friends until they've all fallen out of sight (then the
+; timer stops)
+.proc   warpFriendStep
+
+    ldx     friendCount
+    beq     update
+    dex
+loop:
+    lda     friendState,x
+    cmp     #FRIEND_STAND
+    bne     next
+    lda     #FRIEND_FALL
+    sta     friendState,x
+next:
+    dex
+    bpl     loop
+update:
+    jsr     updateFriends
+    beq     done                ; all gone
+    lda     #FRIEND_TICKS
+    ldx     #WARP_FRIEND_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+done:
+    rts
 
 .endproc
 
@@ -4379,6 +4556,8 @@ bumpSideY:      .byte   $FF     ;   row, $FF = none
 bumpHead:       .byte   0       ; non-zero if the head bumped this tick
 
 currentLevel:   .byte   0       ; stored level that is active (0 = title)
+warpVisited:    .byte   0       ; bit 7 set once level_warp has started this game (gameStart clears)
+bossesDefeated: .byte   0       ; DEFEATED_* bits: worlds whose boss is beaten (gameStart clears)
 randomSeed:     .byte   $A5     ; random state (never 0)
 
 ; Event queue (postEvent / processEvents): eventTail = oldest event,
@@ -4508,11 +4687,37 @@ rectI:          .byte   0
 ; Title scene (titleEvents): the friends stand on the mound (top row 32,
 ; columns 79..92) where the earth opens (level0_hole1..3.png)
 TITLE_FRIENDS   = 4
-;                       yellow  pink    green   orange
+;                       aqua    orange  pink    yellow
 titleFriendX:   .byte   83,     86,     88,     91
 titleFriendY:   .byte   31,     31,     31,     31      ; standing row
-titleFriendColor:.byte  $D,     $B,     $C,     $9
+titleFriendColor:.byte  FRIEND_GREEN_WORLD, FRIEND_BLUE_WORLD, FRIEND_PURPLE_WORLD, FRIEND_YELLOW_WORLD
 .assert TITLE_FRIENDS <= ACTOR_COUNT, error, "too many title friends for the actors"
+
+; Warp scene (warpEvents): a friend above each hole (holes are 4 wide at
+; columns 3-6, 13-16, 23-26, 33-36), each world's friend over its hole
+WARP_FRIENDS    = 4
+WARP_FRIEND_Y   = 35            ; starting row
+;                       green   blue    purple  yellow  (world)
+warpFriendX:    .byte   5,      15,     25,     35
+warpFriendColor:.byte   FRIEND_GREEN_WORLD, FRIEND_BLUE_WORLD, FRIEND_PURPLE_WORLD, FRIEND_YELLOW_WORLD
+.assert WARP_FRIENDS <= ACTOR_COUNT, error, "too many warp friends for the actors"
+warpIndex:      .byte   0       ; warpInit loop, warpFallOff level
+; Level each hole leads to: falling off in columns 0-9, 10-19, 20-29, 30+
+WARP_HOLE_WIDTH = 10            ; columns per hole
+warpLevel:      .byte   LEVEL_GREEN_1, LEVEL_BLUE_1, LEVEL_PURPLE_1, LEVEL_YELLOW_1
+WARP_HOLES      = * - warpLevel
+; Beaten worlds (bossesDefeated): bit per hole, in warpLevel order. A
+; boss sets its bit; warpInit fills that hole in with the art at columns
+; +WARP_FILL_SRC, rows WARP_FILL_Y..47, and its friend hops on top
+DEFEATED_GREEN  = $01
+DEFEATED_BLUE   = $02
+DEFEATED_PURPLE = $04
+DEFEATED_YELLOW = $08
+warpHoleBit:    .byte   DEFEATED_GREEN, DEFEATED_BLUE, DEFEATED_PURPLE, DEFEATED_YELLOW
+.assert * - warpHoleBit = WARP_HOLES, error, "warpHoleBit needs an entry per hole"
+WARP_FILL_SRC   = 64            ; filled-in art: columns hole + 64
+WARP_FILL_Y     = 38            ; first row copied (even)
+WARP_HOP_Y      = 37            ; standing row of a rescued friend
 ; Hops: rows above the standing row, one entry per friend step, each
 ; ending with 0 (landed). hopStart is picked by random & 3, so 2 rows
 ; high is twice as likely as 1 or 3
@@ -4675,48 +4880,81 @@ LEVEL_PAGES = (levelDataEnd - levelData) / 256
 .assert (levelDataEnd - levelData) .mod 256 = 0, error, "level size must be whole pages"
 
 ; Stored levels: each in its own scope so the labels don't clash
-; (e.g. level1Data::levelData)
+; (e.g. levelWarpData::levelData)
 
-.proc level0Data
+.proc level0Data                ; title
 .include "level0.asm"
 .endproc
 
-.proc level1Data
-.include "level1.asm"
+.proc levelWarpData             ; pick a world
+.include "level_warp.asm"
 .endproc
 
-.proc level2Data
-.include "level2.asm"
+.proc levelBlue1Data
+.include "level_blue_1.asm"
 .endproc
 
-.proc level3Data
-.include "level3.asm"
+.proc levelPurple1Data
+.include "level_purple_1.asm"
 .endproc
 
-.proc level4Data
-.include "level4.asm"
+.proc levelGreen1Data
+.include "level_green_1.asm"
 .endproc
 
-.proc level5Data                ; boss level
-.include "boss1.asm"
+.proc levelGreen2Data
+.include "level_green_2.asm"
 .endproc
 
-; Start page of each stored level, indexed by level number
+.proc levelYellow1Data
+.include "level_yellow_1.asm"
+.endproc
+
+.proc levelGreenBossData        ; boss level
+.include "level_green_boss.asm"
+.endproc
+
+; Start page of each stored level, indexed by level number (LEVEL_* =
+; that number, for startLevel)
 levelPage:
-    .byte   >level0Data::levelData
-    .byte   >level1Data::levelData
-    .byte   >level2Data::levelData
-    .byte   >level3Data::levelData
-    .byte   >level4Data::levelData
-    .byte   >level5Data::levelData
+LEVEL_TITLE = * - levelPage
+    .byte   >level0Data::levelData          ; 0
+LEVEL_WARP = * - levelPage
+    .byte   >levelWarpData::levelData       ; 1
+LEVEL_BLUE_1 = * - levelPage
+    .byte   >levelBlue1Data::levelData      ; 2
+LEVEL_PURPLE_1 = * - levelPage
+    .byte   >levelPurple1Data::levelData    ; 3
+LEVEL_GREEN_1 = * - levelPage
+    .byte   >levelGreen1Data::levelData     ; 4
+LEVEL_GREEN_2 = * - levelPage
+    .byte   >levelGreen2Data::levelData     ; 5
+LEVEL_YELLOW_1 = * - levelPage
+    .byte   >levelYellow1Data::levelData    ; 6
+LEVEL_GREEN_BOSS = * - levelPage
+    .byte   >levelGreenBossData::levelData  ; 7
 LEVEL_COUNT = * - levelPage
+
+; Level that follows each level (advanceLevel: EVT_LEVEL_END, the default
+; for falling off, and the Space cheat), indexed by level number. The warp
+; level's holes pick their own (warpLevel); its entry is for the cheat
+levelNext:
+    .byte   LEVEL_WARP          ; title
+    .byte   LEVEL_BLUE_1        ; warp
+    .byte   LEVEL_PURPLE_1      ; blue_1
+    .byte   LEVEL_GREEN_1       ; purple_1
+    .byte   LEVEL_GREEN_2       ; green_1
+    .byte   LEVEL_GREEN_BOSS    ; green_2
+    .byte   LEVEL_GREEN_BOSS    ; yellow_1
+    .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
+.assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level1                2 level2                3 level3                4 level4                5 boss1
-levelHandlerLo: .lobytes    titleEvents,            defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
-levelHandlerHi: .hibytes    titleEvents,            defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"
