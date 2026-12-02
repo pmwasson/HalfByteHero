@@ -59,8 +59,11 @@ planned, so the player must not follow the friend out.
 - **background** (`$C00` bytes, page aligned, 128 columns wide, wrapping) is
   both the picture and the collision map. `drawScreen1/2` are unrolled
   copies (~10K cycles, ~57% of a frame).
-- **Collision:** `isSolid` = color ≠ `levelBgColor`. `playerIsSolid` also
+- **Collision:** `isSolid` = color ≠ `levelBgColor` and ≠ `levelShadowColor`
+  (the shadow color is a second, not solid background color; = the
+  background color when a level has none). `playerIsSolid` also
   counts touches of `levelSpikeColor` as spike hits. White is solid too.
+  Every collision test goes through `isSolid`.
 - **Player:** always white, drawn with ORA via `plotWhite` (so it's
   invisible over white; white is only used for clouds out of reach).
   Screen column = `playerXHi − scrollOffset`; that is `PLAYER_SCREEN_X`
@@ -102,6 +105,8 @@ planned, so the player must not follow the friend out.
   clear the player isn't updated, drawn, pushed or touching anything
   (`playerInSpan` and the touch checks test it), and a second death is
   ignored. `playerInit` (respawn, new level) sets it.
+- **Lives:** infinite (author's choice): a death always respawns, no
+  lives counter or game over.
 - **random:** 8-bit Galois LFSR (poly `$1D`, seed `$A5`); same sequence
   every run.
 
@@ -119,7 +124,8 @@ planned, so the player must not follow the friend out.
   handlers can call it.
 - Level handlers handle what they want and `jmp defaultEventHandler` for
   the rest (A/X/Y unchanged). Examples: `boss1Events` (switch →
-  `clearColor` + `SND_SWITCH`), `titleEvents` (title tune).
+  `swapColorRect` + `SND_SWITCH`), `titleEvents` (title tune),
+  `blue2Events` (ghosts).
 
 | Event | X | Y | Default |
 | --- | --- | --- | --- |
@@ -137,11 +143,18 @@ planned, so the player must not follow the friend out.
 
 - Timers: `startTimer` (X = 0..3, A/Y = 16-bit ticks, 0 stops),
   `updateTimers` posts `EVT_TIMER` at 0.
-- Helpers for handlers: `clearColor` (A), `respawnPlayer`, `startLevel`,
+- Helpers for handlers: `respawnPlayer`, `startLevel`,
   `advanceLevel`, `playSound`, `playNote`, `playTune` (A = `TUNE_*`),
   `lockInput` / `unlockInput`, `startTimer` (use timers 1–3 alongside
-  tunes), `setRegion` / `clearRegion`, `copyRect`, `copyArea`, actors,
-  `panCamera` / `returnCamera`.
+  tunes), `setRegion` / `clearRegion`, `copyRect`, `copyArea`,
+  `swapColorRect`, actors, `panCamera` / `returnCamera`.
+- **swapColorRect** (A = from color, X = to color, rectangle `swapX/Y`,
+  `swapW` columns × `swapH` pixel rows, any row/height, columns wrap,
+  rows within 0–47, W/H ≥ 1): recolors matching background pixels,
+  objects untouched (keep moving objects out). ~45 cycles/pixel. Returns
+  carry set if the player is active and now inside a solid pixel. Meant
+  for a ghost ledge: a switch swaps the shadow color to a solid color
+  unused elsewhere in the level, a timer swaps it back (`blue2Events`).
 - **Friends** (generic, used by title and boss): `addFriend` (X = column,
   Y = standing row, A = color; returns X = index) uses actors
   0..friendCount-1. A handler calls `updateFriends` every `FRIEND_TICKS`
@@ -213,8 +226,32 @@ planned, so the player must not follow the friend out.
   (`LEVEL_GREEN_1`, …) are defined in `levelPage`.
 - **levelNext** (next to `levelPage`, one entry per level, asserted):
   the level `advanceLevel` goes to (falling off by default, the Space
-  cheat). green_1 → green_2 → green_boss; bosses → warp; others in
-  order for now (yellow_1 → green_boss).
+  cheat). green_1 → green_2 → green_boss; blue_1 → blue_2; bosses → warp;
+  blue_2, purple_1, yellow_1 → warp for now (no bosses yet, so their holes
+  stay open: only bosses set `bossesDefeated`).
+- **Ghosts** (`blue2Events`, level_blue_2): timed color swaps, one row
+  per switch in the `ghost*` tables (`ghostSwitchX` = the switch's objX,
+  `ghostFrom/To`, `ghostRectX/Y/W/H`), each on timer `GHOST_TIMER`+i with
+  its own `ghostStepsLeft`, so both can run at once (`ghostIndex` = the
+  one being handled). Medium blue ($6) = a solid ghost in this level
+  (author's art: the doors match the solid ledge); it's only in the door
+  rectangle, and the rectangles don't overlap, so sharing it is safe.
+  `GHOST_LEDGE`: upper switch (19,19), the 3 pink (shadow) platforms
+  (row 11, columns 18–60) → medium blue (solid). `GHOST_DOORS`: lower
+  switch (71,38), the 6 medium blue doors (columns 15–59, rows 32–40) →
+  pink (open). Pink
+  is the only possible "open" color: swapping to the background couldn't
+  be undone. A swap that leaves the player inside something solid (a
+  door closing on them) pushes them one column right (`ghostPushOut`;
+  right of every door is open; author's choice: right, not left, so the
+  last door can't skip to the exit), or `DEATH_CRUSH` if that's solid. The door swap is
+  405 pixels, ~18K cycles: may drop a frame. Each switch (if its
+  `ghostStepsLeft` = 0) swaps with `swapColorRect` + `SND_CLUNK`,
+  for `GHOST_SECONDS`=8 s (tested: author says 8 is right; 3 too short, 10 too easy): `SND_CLINK` every second
+  (1–7 s), plus 2 quick clinks in the last second (`GHOST_QUICK_STEPS`=3
+  steps of `GHOST_QUICK_TICKS`=20: 7⅓, 7⅔ s), swapped back + clunk at
+  8 s, then re-armed; presses meanwhile are ignored. `ghostStepsLeft`
+  counts timer steps (`GHOST_STEPS` = 10). `EVT_LEVEL_START` re-arms.
 - **Beaten worlds:** `bossesDefeated` (`DEFEATED_GREEN/BLUE/PURPLE/YELLOW`
   = $01/$02/$04/$08, hole order, `warpHoleBit`); `bossSwitch` sets
   green. Each warp start fills every beaten hole: `copyArea` of its 10
@@ -229,27 +266,39 @@ planned, so the player must not follow the friend out.
 - Each level is `$D00` bytes: `.align 256`, `levelData:` header page,
   `.align 256`, `background:`, `levelDataEnd:` (asserted).
 - Header: `levelBgColor`, `levelSpikeColor`, `levelStartX/Y`, `levelScroll`
-  (`$FF` = scroll), `levelId`, `objCount`, then 8 tables (`objType`, `objX`,
-  `objY`, `objWidth`, `objColor`, `objMin`, `objMax`, `objDir`) of
-  `OBJ_TABLE_SIZE = 30` entries each = 247 bytes. 9 bytes left for new
-  header state; add new bytes after `levelId`.
-- The active level is `level0.asm` included unscoped (global labels).
-  Stored levels are included inside `.proc levelNData`, listed in
+  (`$FF` = scroll), `levelId`, `levelShadowColor`, `objCount`, then 8
+  tables (`objType`, `objX`, `objY`, `objWidth`, `objColor`, `objMin`,
+  `objMax`, `objDir`) of `OBJ_TABLE_SIZE = 30` entries each = 248 bytes.
+  8 bytes left for new header state; add new bytes after
+  `levelShadowColor` (and an equate for the active level in game.asm).
+- The active level lives at `ACTIVE_LEVEL` = `$1000`–`$1CFF` (free RAM
+  between lo-res page 2 and the binary), not in the binary: its global
+  labels (`levelBgColor`, `objX`, `background`, …) are equates =
+  `$1000` + the field's offset in `level0Data`, so they follow header
+  changes (a new header field needs a line there). Garbage until
+  `gameStart` → `startLevel(0)` copies level 0 in. Stored levels are included inside `.proc levelNData`, listed in
   `levelPage` (gives `LEVEL_COUNT`). `startLevel(A)` → `copyLevel` →
   reset queue/timers, pick handler → `initObjects` → player start →
   `playerInit` → post `EVT_LEVEL_START`.
-- Order (= ids 0–7): 0 `level0` (title page), 1 `level_warp` (pick a
+- Order (= ids 0–8): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
-  5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`. Procs are
+  5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`,
+  8 `level_blue_2` (appended; play order comes from `levelNext`). Procs are
   `level0Data`, `levelWarpData`, `levelBlue1Data`, … Worlds: each has a
   friend whose color matches the world, 2–4 levels + a boss (planned).
   The boss level's dark green spike color is intentional.
+- **Color conventions** (author's, all worlds except yellow): moving
+  platforms light blue, checkpoints yellow, crumbling ledges orange,
+  switches aqua, drips = the spike color (poison). Each world has its own
+  spike color: blue red, purple pink, green dark green. Background black
+  with dark blue / brown / purple walls. Ghost (shadow) pink / solid
+  medium blue in level_blue_2.
 - **Add a level:** PNG in `images\`, a line in `build.bat` with a new
   unique `--id`, a `.proc levelNData` include and a `levelPage` entry in
   `game.asm`, and a `levelHandlerLo/Hi` entry for its id.
-- **Memory:** the binary loads at `$2000`, ~36.3K (37210 bytes incl. the
-  header), ending around `$B156`. ~3.4K free below ProDOS (`$BF00`):
-  room for 1 more level at most. If it runs out:
+- **Memory:** the binary loads at `$2000`, 37726 bytes incl. the `$3A`
+  byte header, code + data ending at `$B324`. ~3K free below ProDOS
+  (`$BF00`): not enough for another level (`$D00`). If it runs out:
   load levels from disk (one file, `SET_MARK` to level × `$D00`), and/or RLE
   compress (~800 bytes/level estimated).
 
@@ -266,12 +315,13 @@ neighbors). White blobs are ordinary pixels. Not directly on a spike.
 
 | Shape | Meaning |
 | --- | --- |
-| 1 pixel | spike color = pixel to its left; becomes a spike (exactly one that isn't a switch end) |
+| 1 pixel | spike color = pixel to its left; becomes a spike (at most one that isn't a switch end; none = no spikes, `levelSpikeColor` = `$FF`, which matches no color, so the engine needs no check; the converter notes it on stderr. Title and warp have none) |
 | two 1 pixel markers, 2 apart in a row or column | switch: the pixel between is the switch color (not white, background or spike); becomes 3 solid pixels. A lone pixel 2 from two others is an error |
 | 2×2 | background color = pixel left of its top left (exactly one) |
 | 1w×2h | checkpoint: bottom 2 pixels of a column ≥3 tall on solid ground |
 | 2w×1h | crumbling ledge: 2 end pixels of a 1-high row ≥3 wide |
 | 3×3 L (left column + bottom row) | lock the screen; L's middle column = screen column 20 (at most one; start must be on that screen) |
+| 3×3 ring (8 pixels around the middle) | shadow color = the middle pixel (at most one; not background or spike; no object or switch may be that color); the ring becomes the shadow color |
 
 **Paths** (PATH and PATH2 behave the same; alternate them so paths can
 touch). Fill the pixels the object sweeps but doesn't start on:
@@ -336,8 +386,8 @@ platforms; tested).
   (`bumpSideX/Y` from `playerMoveX`); just being beside/under it doesn't
   count (author's choice). Posts `EVT_SWITCH` once; the latch clears when
   none of the player's 4 neighbors is part of it. What it does is up to
-  the level handler; `clearColor` removes a color everywhere (~5 frame
-  pause, accepted) plus that color's objects.
+  the level handler, e.g. `swapColorRect` (the old whole-level
+  `clearColor` was removed: a rectangle is much faster).
 
 ## Sound
 
@@ -347,10 +397,10 @@ the slide. `playSound` replaces, `playSoundIfIdle` only plays if silent or
 the same sound. Keep pitch ≤ ~200 so VBL latency stays low.
 
 ```
-;   jump land ride crack crumble death checkpoint bump level drip pew switch hop bubble
-soundPitchTable: 40,120,180,30,60,100,80,150,180,35,20,200,50,150
-soundSlideTable: <-2,8,0,6,10,6,<-4,10,<-8,<-6,8,<-5,<-6,<-12
-soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
+;   jump land ride crack crumble death checkpoint bump level drip pew switch hop bubble clunk clink
+soundPitchTable: 40,120,180,30,60,100,80,150,180,35,20,200,50,150,170,30
+soundSlideTable: <-2,8,0,6,10,6,<-4,10,<-8,<-6,8,<-5,<-6,<-12,5,0
+soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4,6,3
 ```
 
 - "Progress" sounds rise, "bad" sounds fall. Checkpoint and level should
@@ -392,7 +442,11 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
   removed from level_green_boss.png and made friend 0): stands during the intro,
   hops (timer 2) after the unlock; cage interior rows 27–30 fits the
   3-row hop. Switch (`bossSwitch`) starts the outro, controls locked
-  throughout: `clearColor` (opens the cage), `lockInput`,
+  throughout: `swapColorRect` medium blue → background in two
+  rectangles that hold all of the level's medium blue, each as small as
+  possible: the cage (`BOSS_CAGE_*`: columns 34–39, rows 26–30) and the
+  player's way out on the far left (`BOSS_EXIT_*`: columns 1–3, rows
+  12–47), ~6K cycles together, `lockInput`,
   `removeObjects(OBJ_DRIP)` (drips gone for good: easy way back),
   `SND_SWITCH`, respawn = the player's position (so dying can't skip the
   platform ride back), friend stands. `bossPhase` (`BOSS_PHASE_INTRO /
@@ -404,10 +458,12 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4
   `EVT_TUNE_END` → CHEER phase, while `TUNE_BOSS`'s end = intro unlock);
   60 more; the friend cheers and runs off; when he's gone
   `bossFriendStep` plugs his exit (39,30) with brown (`setPixel`;
-  `clearColor` had opened the right wall there, and columns 40–63 are
+  the switch had opened the right wall there, and columns 40–63 are
   empty, so the player could leave off screen and fall off → title) and
-  unlocks. The other light blue wall gap (39,13–15) is walled off
-  behind by columns 34–38. `bossShow` = the shared copy + bubble. Simulated: each sink
+  unlocks. The cage bars and wall gaps are medium blue (was light blue,
+  so the platform could be light blue like every level's); the switch is
+  aqua like every switch, stays after the press, and `bossSwitch` ignores
+  presses once `bossPhase` is past `BOSS_PHASE_INTRO`. `bossShow` = the shared copy + bubble. Simulated: each sink
   step equals the matching rise step, area blank at the end.
 - **removeObjects** (A = `OBJ_*`): erases every row object of that type
   from the background and sets it to `OBJ_NONE` (not checkpoints).
@@ -424,12 +480,11 @@ enables:
 - `checkFrameTime` (start of `waitVBL`): detects a frame that didn't fit
   (IIe/IIgs already in vertical blank, or the IIc VBL flag already set),
   counts `missedFrames` (stops at 255) and flashes a white pixel at screen
-  (0,0) for 8 frames. `clearColor` and level starts are expected spills.
+  (0,0) for 8 frames. Level starts are expected spills.
 - `droppedEvents`: events lost to a full queue (stops at 255).
 
 ## Open items
 
-- `respawnPlayer` has a TODO to lose a life.
 - level_yellow_1 (ex level4, the bullet test level) will be redesigned by the author. Its
   scrolling looks choppier (no dropped frames). Likely cause: long
   horizontal floors give no motion cue and the 1-pixel vertical walls jump

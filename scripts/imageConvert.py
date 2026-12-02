@@ -9,7 +9,7 @@ from PIL import Image
 #   imageConvert.py --level --id N input.png output.png
 #       Level: 128 x 48, every pixel must be an exact Apple II color or one
 #       of the marker colors below. Writes the level data that game.asm
-#       includes (levelBgColor, levelSpikeColor, levelId, the obj* tables
+#       includes (levelBgColor, levelSpikeColor, levelId, levelShadowColor, the obj* tables
 #       and background). N (0..255) is the level's unique id, which picks
 #       its event handler in game.asm (levelHandlerLo/Hi).
 #       output.png is the converted image (markers replaced) for checking.
@@ -49,10 +49,11 @@ APPLE2_PALETTE = [
 #
 #   MARK        one color for several markers, told apart by the shape of
 #               each 4-connected group (groups must not touch each other):
-#     1 pixel   spike color (exactly one lone pixel that isn't a switch
+#     1 pixel   spike color (at most one lone pixel that isn't a switch
 #               end, see below): the pixel to its left is the spike color.
 #               The marker becomes a spike too, so put it at the end of a
-#               row of spikes
+#               row of spikes. None = no spikes: levelSpikeColor = $FF,
+#               which matches no color (noted on stderr)
 #     2 x 2     background color (exactly one): the pixel to the left of
 #               its top left is the background color. Becomes background
 #     1w x 2h   checkpoint: the bottom 2 pixels of a 1 pixel wide column in
@@ -74,6 +75,12 @@ APPLE2_PALETTE = [
 #               row of a 3x3. Its middle column is the screen's center
 #               column (20), so wall in the 40 columns around it. Becomes
 #               background. At most one
+#     3x3 ring  shadow color (at most one): the 8 pixels around a pixel of
+#               the shadow color. Shadow pixels aren't solid (a second
+#               background color, e.g. a ghost ledge or a wall to walk
+#               through). Becomes the shadow color. Not the background or
+#               spike color, and no object may be that color. Without a
+#               ring levelShadowColor = the background color
 #   MARK_PATH   moving platform path (MARK_PATH2 works the same, so paths
 #   MARK_PATH2  can touch if they alternate colors): fill the pixels the
 #               platform sweeps that it doesn't start on. The shape sets the
@@ -125,8 +132,8 @@ COLOR_WHITE = 0xF                # a lone white pixel marks the player start
 
 LEVEL_W, LEVEL_H = 128, 48
 OBJ_TABLE_SIZE = 30                     # entries in each obj* table (fixed):
-                                        # 7 header bytes + 8 tables x 30 = 247,
-                                        # leaving 9 of the 256 byte header page
+                                        # 8 header bytes + 8 tables x 30 = 248,
+                                        # leaving 8 of the 256 byte header page
                                         # free for new level state
 LEVEL_DATA_SIZE = 0x100 + LEVEL_W * LEVEL_H // 2    # header page + background
 
@@ -432,7 +439,7 @@ def convert_level(infile, outfile, level_id):
     pix = read_level(infile)
 
     # Sort the MARK groups by shape
-    singles, bgs, checks, ledges, locks = [], [], [], [], []
+    singles, bgs, checks, ledges, locks, rings = [], [], [], [], [], []
     for blob in marker_blobs(pix, 'mark'):
         xs = sorted({p[0] for p in blob})
         ys = sorted({p[1] for p in blob})
@@ -442,20 +449,26 @@ def convert_level(infile, outfile, level_id):
                                               (x + 1, y + 2), (x + 2, y + 2)}:
             locks.append((x, y))            # L: lock the screen (no scrolling)
             continue
+        if (w, h) == (3, 3) and set(blob) == {(x + dx, y + dy) for dx in range(3)
+                                              for dy in range(3) if (dx, dy) != (1, 1)}:
+            rings.append((x, y))            # ring: shadow color in the middle
+            continue
         if len(blob) != w * h:
             w = h = 0                       # not a rectangle
         shape = {(1, 1): singles, (2, 2): bgs, (1, 2): checks, (2, 1): ledges}.get((w, h))
         if shape is None:
             raise LevelError(f"marker at ({x},{y}) is not a known shape (1x1 spike color, "
                              f"2x2 background color, 1 wide x 2 high checkpoint, 2 wide x "
-                             f"1 high ledge, 3x3 L lock, or a switch: 2 lone markers with "
-                             f"the switch color between them), or touches another marker")
+                             f"1 high ledge, 3x3 L lock, 3x3 ring shadow color, or a switch: "
+                             f"2 lone markers with the switch color between them), or "
+                             f"touches another marker")
         shape.append((x, y))
     switches, spikes = pair_switches(singles)
-    for name, found in (("1 pixel (spike color, not part of a switch)", spikes),
-                        ("2x2 (background color)", bgs)):
-        if len(found) != 1:
-            raise LevelError(f"need exactly one {name} marker, found {len(found)}: {found}")
+    if len(bgs) != 1:
+        raise LevelError(f"need exactly one 2x2 (background color) marker, found {len(bgs)}: {bgs}")
+    if len(spikes) > 1:
+        raise LevelError(f"at most one 1 pixel (spike color, not part of a switch) marker, "
+                         f"found {len(spikes)}: {spikes}")
 
     def color_left(x, y, what):
         if x == 0 or not isinstance(pix[y][x - 1], int):
@@ -464,10 +477,31 @@ def convert_level(infile, outfile, level_id):
 
     bgx, bgy = bgs[0]
     bg = color_left(bgx, bgy, "background")
-    spx, spy = spikes[0]
-    spike = color_left(spx, spy, "spike")
-    if spike == bg:
-        raise LevelError("spike color is the same as the background color")
+    spike = None                # no marker: no spikes (levelSpikeColor = $FF)
+    if spikes:
+        spx, spy = spikes[0]
+        spike = color_left(spx, spy, "spike")
+        if spike == bg:
+            raise LevelError("spike color is the same as the background color")
+    else:
+        print(f"{os.path.basename(infile)}: no spike marker, spikes off", file=sys.stderr)
+
+    # Shadow color: the ring becomes the shadow color (before find_start,
+    # since a white shadow center would look like the start)
+    shadow = bg
+    if len(rings) > 1:
+        raise LevelError(f"only one 3x3 ring (shadow color) marker allowed, found "
+                         f"{len(rings)}: {rings}")
+    if rings:
+        rx, ry = rings[0]
+        shadow = pix[ry + 1][rx + 1]
+        if not isinstance(shadow, int) or shadow in (bg, spike):
+            raise LevelError(f"shadow color ring at ({rx},{ry}) needs an Apple II color in "
+                             f"its center ({rx + 1},{ry + 1}) that isn't the background or "
+                             f"the spike color")
+        for dy in range(3):
+            for dx in range(3):
+                pix[ry + dy][rx + dx] = shadow
 
     # Switches: the 3 pixels become the switch color (checked before
     # find_start, since a white switch center would look like the start)
@@ -475,10 +509,10 @@ def convert_level(infile, outfile, level_id):
     for x, y, w, h in switches:
         mx, my = x + w // 2, y + h // 2     # center pixel
         color = pix[my][mx]
-        if not isinstance(color, int) or color in (bg, spike, COLOR_WHITE):
+        if not isinstance(color, int) or color in (bg, spike, shadow, COLOR_WHITE):
             raise LevelError(f"switch at ({x},{y}) needs an Apple II color in its center "
-                             f"({mx},{my}) that isn't the background, the spike color or "
-                             f"white")
+                             f"({mx},{my}) that isn't the background, the spike color, "
+                             f"the shadow color or white")
         for dy in range(h):
             for dx in range(w):
                 pix[y + dy][x + dx] = color
@@ -488,7 +522,8 @@ def convert_level(infile, outfile, level_id):
     startX, startY = find_start(pix)
     for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
         pix[bgy + dy][bgx + dx] = bg
-    pix[spy][spx] = spike       # the marker is a spike too
+    if spike is not None:
+        pix[spy][spx] = spike   # the marker is a spike too
     pix[startY][startX] = bg
     if startY + 1 < LEVEL_H and pix[startY + 1][startX] == spike:
         raise LevelError(f"player start ({startX},{startY}) is standing on a spike "
@@ -569,6 +604,14 @@ def convert_level(infile, outfile, level_id):
 
     objects.sort(key=lambda o: (o['x'], o['y']))
 
+    # Objects are solid (or touched) by position, but isSolid treats the
+    # shadow color as open, so none may be that color
+    if shadow != bg:
+        for o in objects:
+            if o['color'] == shadow:
+                raise LevelError(f"{o['type']} at ({o['x']},{o['y']}) is the shadow color "
+                                 f"(${shadow:X}); objects can't be the shadow color")
+
     # Platforms and paths become background in the data
     for y in range(LEVEL_H):
         for x in range(LEVEL_W):
@@ -586,10 +629,10 @@ def convert_level(infile, outfile, level_id):
     out.putdata([pix[y][x] for y in range(LEVEL_H) for x in range(LEVEL_W)])
     out.save(outfile)
 
-    write_level_asm(infile, level_id, bg, spike, startX, startY, scroll, objects, pix)
+    write_level_asm(infile, level_id, bg, spike, shadow, startX, startY, scroll, objects, pix)
 
 
-def write_level_asm(infile, level_id, bg, spike, startX, startY, scroll, objects, pix):
+def write_level_asm(infile, level_id, bg, spike, shadow, startX, startY, scroll, objects, pix):
     count = len(objects)
     if count > OBJ_TABLE_SIZE:
         raise LevelError(f"{count} objects, the obj* tables only hold {OBJ_TABLE_SIZE}")
@@ -605,11 +648,15 @@ def write_level_asm(infile, level_id, bg, spike, startX, startY, scroll, objects
     print("levelData:")
     print()
     print(f"levelBgColor:   .byte   ${bg:X}")
-    print(f"levelSpikeColor:.byte   ${spike:X}")
+    if spike is None:
+        print("levelSpikeColor:.byte   $FF         ; no spikes (matches no color)")
+    else:
+        print(f"levelSpikeColor:.byte   ${spike:X}")
     print(f"levelStartX:    .byte   {startX}")
     print(f"levelStartY:    .byte   {startY}")
     print(f"levelScroll:    .byte   ${scroll:02X}         ; $FF = scroll, else locked left column")
     print(f"levelId:        .byte   {level_id:<12}; unique id, picks the event handler")
+    print(f"levelShadowColor:.byte  ${shadow:X}           ; not solid (= levelBgColor if none)")
     print()
     print(f"objCount:       .byte   {count}")
     print()

@@ -445,6 +445,8 @@ SND_PEW             = 10
 SND_SWITCH          = 11
 SND_HOP             = 12
 SND_BUBBLE          = 13
+SND_CLUNK           = 14
+SND_CLINK           = 15
 SND_NOTE           = $FF       ; soundId while a playNote note plays (no table row)
 
 ;-----------------------------------------------------------------------------
@@ -1093,7 +1095,7 @@ done:
 ;
 ; Read the pixel at level column X, row Y in the background buffer
 ; Returns the pixel color (0..15) in A, carry set if it isn't
-; levelBgColor (solid)
+; levelBgColor or levelShadowColor (solid)
 ; Column wraps at LEVEL_WIDTH
 ; Rows >= PLAYFIELD_HEIGHT (including $FF) return levelBgColor / carry clear
 ; Preserves X and Y
@@ -1137,6 +1139,8 @@ odd:
 test:
     ldy     isSolidRow          ; restore Y
     cmp     levelBgColor
+    beq     open
+    cmp     levelShadowColor    ; = levelBgColor if the level has none
     beq     open
     sec                         ; carry set = solid
     rts
@@ -1828,7 +1832,7 @@ bump:                           ; stay in this row at its top edge
 ;       objMin          0, or 1 while pressed (see checkSwitch)
 ;       Standing on it or bumping into it (head or side) posts
 ;       EVT_SWITCH; the level's event handler decides what it does
-;       (e.g. clearColor)
+;       (e.g. swapColorRect)
 ;
 ; Objects are drawn into the background buffer, so isSolid and drawScreen
 ; see them with no extra work. Platforms are 1 pixel high strips. They move 1
@@ -2724,81 +2728,6 @@ outside:
 .endproc
 
 ;-----------------------------------------------------------------------------
-; clearColor
-;
-; For event handlers (e.g. a switch): remove color A everywhere. Every
-; background pixel of that color becomes levelBgColor and every object
-; of that color (including a switch of that color) becomes OBJ_NONE.
-; Can't be undone (until the level restarts).
-; Scans the whole background buffer, about 80,000 cycles (~5 frames).
-; Uses mapPtr0/1. Clobbers A, X, Y
-;-----------------------------------------------------------------------------
-
-BACKGROUND_PAGES    = LEVEL_WIDTH * PLAYFIELD_HEIGHT / 2 / 256
-
-.proc   clearColor
-
-    sta     clearTop            ; color to clear, as top and bottom pixel
-    asl
-    asl
-    asl
-    asl
-    sta     clearBottom
-    lda     levelBgColor        ; background, as top and bottom pixel
-    sta     bgTop
-    asl
-    asl
-    asl
-    asl
-    sta     bgBottom
-
-    lda     #<background
-    sta     mapPtr0
-    lda     #>background
-    sta     mapPtr1
-    ldx     #BACKGROUND_PAGES
-    ldy     #0
-loop:
-    lda     (mapPtr0),y         ; top pixel (low nibble)
-    and     #$0F
-    cmp     clearTop
-    bne     bottom
-    lda     (mapPtr0),y
-    and     #$F0
-    ora     bgTop
-    sta     (mapPtr0),y
-bottom:
-    lda     (mapPtr0),y         ; bottom pixel (high nibble)
-    and     #$F0
-    cmp     clearBottom
-    bne     next
-    lda     (mapPtr0),y
-    and     #$0F
-    ora     bgBottom
-    sta     (mapPtr0),y
-next:
-    iny
-    bne     loop
-    inc     mapPtr1
-    dex
-    bne     loop
-
-    ldx     objCount            ; remove objects of that color
-objLoop:
-    dex
-    bmi     done
-    lda     objColor,x
-    cmp     clearTop
-    bne     objLoop
-    lda     #OBJ_NONE
-    sta     objType,x
-    jmp     objLoop
-done:
-    rts
-
-.endproc
-
-;-----------------------------------------------------------------------------
 ; removeObjects
 ;
 ; For event handlers: remove every object of type A (OBJ_*): its row is
@@ -3186,7 +3115,6 @@ done:
 ;-----------------------------------------------------------------------------
 
 .proc   respawnPlayer
-    ; TODO: lose a life
     ldx     playerStartX
     ldy     playerStartY
     jmp     playerInit          ; tail call
@@ -3616,6 +3544,102 @@ byteLoop:
     inc     areaDstY
     dec     rectRows
     bne     rowLoop
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; swapColorRect
+;
+; For event handlers (e.g. a ghost ledge: a switch turns the shadow color
+; into a solid color for a while, then back): every pixel of color A in
+; the rectangle swapW columns x swapH pixel rows at (swapX, swapY) becomes
+; color X. Any row and height (works on pixels, not bytes); columns wrap
+; at LEVEL_WIDTH; rows must stay within the playfield (0..47), and
+; swapW, swapH >= 1. Objects aren't changed, so keep moving objects out
+; of the rectangle. ~45 cycles a pixel (a 10 x 1 ledge ~500 cycles).
+; Returns carry set if the player is active and now inside a solid pixel
+; (e.g. shadow turned solid on them), so the handler can deal with it.
+; Uses mapPtr0/1. Clobbers A, X, Y
+;-----------------------------------------------------------------------------
+
+.proc   swapColorRect
+
+    sta     swapFromTop         ; colors as top (low nibble) pixel...
+    stx     swapToTop
+    asl
+    asl
+    asl
+    asl
+    sta     swapFromBottom      ; ...and as bottom (high nibble) pixel
+    txa
+    asl
+    asl
+    asl
+    asl
+    sta     swapToBottom
+
+    lda     swapY
+    sta     swapRow
+    lda     swapH
+    sta     swapRows
+rowLoop:
+    ldy     swapRow
+    jsr     setMapPtr
+    ldx     swapX
+    lda     swapW
+    sta     swapCols
+    lda     swapRow
+    lsr                         ; carry = odd row = bottom pixel
+    bcs     bottomLoop
+
+topLoop:
+    txa
+    and     #LEVEL_WIDTH-1      ; wrap around the level
+    tay
+    lda     (mapPtr0),y
+    and     #$0F
+    cmp     swapFromTop
+    bne     topNext
+    lda     (mapPtr0),y
+    and     #$F0                ; keep bottom pixel
+    ora     swapToTop
+    sta     (mapPtr0),y
+topNext:
+    inx
+    dec     swapCols
+    bne     topLoop
+    beq     nextRow             ; always
+
+bottomLoop:
+    txa
+    and     #LEVEL_WIDTH-1
+    tay
+    lda     (mapPtr0),y
+    and     #$F0
+    cmp     swapFromBottom
+    bne     bottomNext
+    lda     (mapPtr0),y
+    and     #$0F                ; keep top pixel
+    ora     swapToBottom
+    sta     (mapPtr0),y
+bottomNext:
+    inx
+    dec     swapCols
+    bne     bottomLoop
+
+nextRow:
+    inc     swapRow
+    dec     swapRows
+    bne     rowLoop
+
+    clc                         ; player inside something solid now?
+    bit     playerActive
+    bpl     done                ; inactive: no
+    ldx     playerXHi
+    ldy     playerYHi
+    jmp     isSolid             ; tail call: carry = solid
+done:
     rts
 
 .endproc
@@ -4066,10 +4090,18 @@ BOSS_FRIEND         = 0         ; his friend index
 BOSS_SINK_DELAY     = 36        ; ticks from the switch to sinking (the
                                 ; length of SND_SWITCH)
 BOSS_OUTRO_DELAY    = 60        ; ticks (1 sec) sunk -> tune, tune -> cheer
-BOSS_PLUG_X         = 39        ; light blue pixel in the right wall the
+BOSS_PLUG_X         = 39        ; medium blue pixel in the right wall the
 BOSS_PLUG_Y         = 30        ; switch removes (the friend's way out),
-BOSS_PLUG_COLOR     = 8         ; plugged with brown once he's gone. (The
-                                ; gap at 39,13..15 is walled off behind)
+BOSS_PLUG_COLOR     = 8         ; plugged with brown once he's gone
+BOSS_CAGE_COLOR     = 6         ; medium blue: cleared by the switch in two
+BOSS_CAGE_X         = 34        ;   rectangles (all of it in the level):
+BOSS_CAGE_Y         = 26        ;   the cage and its wall gap, columns
+BOSS_CAGE_W         = 6         ;   34..39, rows 26..30
+BOSS_CAGE_H         = 5
+BOSS_EXIT_X         = 1         ;   and the player's way out on the left,
+BOSS_EXIT_Y         = 12        ;   columns 1..3, rows 12..47
+BOSS_EXIT_W         = 3
+BOSS_EXIT_H         = 36
 BOSS_X              = 6         ; boss area: left column (on screen)
 BOSS_SRC_X          = BOSS_X + 64   ; the copy of him (off screen)
 BOSS_WIDTH          = 27        ; columns 6..32
@@ -4183,15 +4215,42 @@ cheer:
 .endproc
 
 ; EVT_SWITCH (X = switch): lock the controls for the outro, open the cage
-; (remove the switch's color everywhere), remove the drips, respawn where
-; the player is now, the friend lands; once the switch sound is over the
-; boss sinks
+; and the way out (medium blue -> background in the two rectangles),
+; remove the drips,
+; respawn where the player is now, the friend lands; once the switch
+; sound is over the boss sinks. Only once: the switch stays, so later
+; presses (bossPhase past the intro) are ignored
 .proc   bossSwitch
+    lda     bossPhase
+    cmp     #BOSS_PHASE_INTRO
+    beq     :+
+    rts                         ; already pressed
+:
     lda     bossesDefeated      ; beaten: the warp's green hole fills in
     ora     #DEFEATED_GREEN
     sta     bossesDefeated
-    lda     objColor,x
-    jsr     clearColor
+    lda     #BOSS_CAGE_X
+    sta     swapX
+    lda     #BOSS_CAGE_Y
+    sta     swapY
+    lda     #BOSS_CAGE_W
+    sta     swapW
+    lda     #BOSS_CAGE_H
+    sta     swapH
+    lda     #BOSS_CAGE_COLOR
+    ldx     levelBgColor
+    jsr     swapColorRect       ; (to background: can't trap the player)
+    lda     #BOSS_EXIT_X        ; the way out on the left
+    sta     swapX
+    lda     #BOSS_EXIT_Y
+    sta     swapY
+    lda     #BOSS_EXIT_W
+    sta     swapW
+    lda     #BOSS_EXIT_H
+    sta     swapH
+    lda     #BOSS_CAGE_COLOR
+    ldx     levelBgColor
+    jsr     swapColorRect
     jsr     lockInput
     lda     #OBJ_DRIP           ; no more drips: an easy way back
     jsr     removeObjects
@@ -4451,6 +4510,177 @@ done:
 .endproc
 
 ;-----------------------------------------------------------------------------
+; blue2Events
+;
+; Event handler for level_blue_2: two timed color swaps ("ghosts"), each
+; started by its own switch and run on its own timer, so both can run at
+; once. Pressing a switch swaps ghostFrom to ghostTo in its rectangle
+; (with a clunk) for GHOST_SECONDS seconds, clinking each second, with 2
+; extra quick clinks in the last second (every GHOST_QUICK_TICKS), then
+; swaps back with a clunk. Presses during that are ignored; the switch
+; re-arms once it has swapped back.
+;   GHOST_LEDGE  upper switch: the 3 pink (shadow) platforms turn medium
+;                blue (solid)
+;   GHOST_DOORS  lower switch: the 6 medium blue doors turn pink (shadow:
+;                open). A door closing on the player pushes them right
+; Solid ghosts are medium blue in both. That's safe because the
+; rectangles don't overlap: each swap only sees its own pixels.
+;-----------------------------------------------------------------------------
+
+GHOST_TIMER         = 1         ; ghost i uses timer GHOST_TIMER + i (0 = tune)
+GHOST_SECONDS       = 8         ; time swapped
+GHOST_STEP_TICKS    = 60        ; 1 second per step...
+GHOST_QUICK_STEPS   = 3         ; ...but the last second is 3 quick steps
+GHOST_QUICK_TICKS   = 20        ;   of 20 ticks (2 extra clinks in it)
+.assert GHOST_QUICK_STEPS * GHOST_QUICK_TICKS = GHOST_STEP_TICKS, error, "quick steps must fill the last second"
+GHOST_STEPS         = GHOST_SECONDS - 1 + GHOST_QUICK_STEPS ; timer steps in all
+
+GHOST_LEDGE         = 0         ; ghost numbers (rows in the ghost* tables)
+GHOST_DOORS         = 1
+;                       ledge   doors
+ghostSwitchX:   .byte   19,     71      ; objX of the switch that starts it
+ghostFrom:      .byte   $B,     $6      ; color while armed: pink / medium blue
+ghostTo:        .byte   $6,     $B      ; color while running: medium blue
+                                        ;   (= the doors, only in the other
+                                        ;   rectangle) / pink (open)
+ghostRectX:     .byte   18,     15      ; ledge: the 3 platforms, columns
+ghostRectY:     .byte   11,     32      ;   18..60, row 11; doors: columns
+ghostRectW:     .byte   43,     45      ;   15..59, rows 32..40
+ghostRectH:     .byte   1,      9
+GHOST_COUNT = * - ghostRectH
+.assert ghostRectH - ghostRectW = GHOST_COUNT, error, "ghost tables differ in length"
+.assert ghostRectX - ghostTo = GHOST_COUNT, error, "ghost tables differ in length"
+.assert ghostFrom - ghostSwitchX = GHOST_COUNT, error, "ghost tables differ in length"
+.assert GHOST_TIMER + GHOST_COUNT <= TIMER_COUNT, error, "not enough timers for the ghosts"
+
+.proc   blue2Events
+
+    cmp     #EVT_LEVEL_START
+    bne     notStart
+    lda     #0                  ; all armed (the level copy is fresh)
+    ldx     #GHOST_COUNT-1
+:
+    sta     ghostStepsLeft,x
+    dex
+    bpl     :-
+    rts
+notStart:
+    cmp     #EVT_SWITCH
+    bne     notSwitch
+    lda     objX,x              ; which switch?
+    ldy     #GHOST_COUNT-1
+find:
+    cmp     ghostSwitchX,y
+    beq     found
+    dey
+    bpl     find
+    rts                         ; not a ghost switch
+found:
+    lda     ghostStepsLeft,y
+    bne     done                ; already running: ignore the press
+    lda     #GHOST_STEPS
+    sta     ghostStepsLeft,y
+    sty     ghostIndex
+    lda     ghostFrom,y         ; armed -> running color
+    ldx     ghostTo,y
+    jmp     ghostSwap           ; tail call
+notSwitch:
+    cmp     #EVT_TIMER
+    bne     default
+    cpx     #GHOST_TIMER
+    bcc     default             ; (timer 0: tunes, A = EVT_TIMER)
+    cpx     #GHOST_TIMER+GHOST_COUNT
+    bcs     default
+    txa
+    sec
+    sbc     #GHOST_TIMER
+    tax                         ; X = ghost
+    stx     ghostIndex
+    dec     ghostStepsLeft,x
+    beq     back
+    lda     #SND_CLINK          ; another step gone
+    jsr     playSound
+    jmp     ghostTimer          ; tail call
+back:
+    ldy     ghostIndex          ; running -> armed color, re-armed
+    lda     ghostTo,y
+    ldx     ghostFrom,y
+    jmp     ghostSwap           ; tail call
+default:
+    jmp     defaultEventHandler ; tail call
+done:
+    rts
+
+.endproc
+
+; Swap color A to color X in ghost ghostIndex's rectangle with a clunk
+; (pushing the player out if it closed on them), then, if steps are left,
+; start the next step
+.proc   ghostSwap
+    pha
+    ldy     ghostIndex
+    lda     ghostRectX,y
+    sta     swapX
+    lda     ghostRectY,y
+    sta     swapY
+    lda     ghostRectW,y
+    sta     swapW
+    lda     ghostRectH,y
+    sta     swapH
+    pla
+    jsr     swapColorRect
+    bcc     :+                  ; player not inside something solid
+    jsr     ghostPushOut        ; e.g. a door closed on them
+:
+    lda     #SND_CLUNK
+    jsr     playSound
+    ldx     ghostIndex
+    lda     ghostStepsLeft,x
+    beq     done                ; swapped back: nothing more to time
+    jmp     ghostTimer          ; tail call
+done:
+    rts
+.endproc
+
+; The player is inside something a ghost swap made solid (a door closed on
+; them): push them one column right (always open beside level_blue_2's
+; doors; right, not left, so the last door can't be used to skip to the
+; exit). Crushed if that is solid too
+.proc   ghostPushOut
+    ldx     playerXHi
+    inx
+    ldy     playerYHi
+    jsr     isSolid             ; (wraps the column, keeps X and Y)
+    bcs     crush
+    txa
+    and     #LEVEL_WIDTH-1
+    sta     playerXHi
+    rts
+crush:
+    lda     #DEATH_CRUSH
+    jmp     killPlayer          ; tail call
+.endproc
+
+; Start ghost ghostIndex's timer for its next step (quick in the last second)
+.proc   ghostTimer
+    ldx     ghostIndex
+    lda     #GHOST_STEP_TICKS
+    ldy     ghostStepsLeft,x
+    cpy     #GHOST_QUICK_STEPS+1
+    bcs     :+                  ; not the last second yet
+    lda     #GHOST_QUICK_TICKS
+:
+    pha
+    txa
+    clc
+    adc     #GHOST_TIMER
+    tax                         ; X = its timer
+    pla
+    ldy     #0
+    jmp     startTimer          ; tail call
+.endproc
+
+;-----------------------------------------------------------------------------
 ; Timers
 ;
 ; TIMER_COUNT level timers counting down once per tick (60 per second).
@@ -4578,10 +4808,6 @@ timerLo:        .res    TIMER_COUNT ; ticks left, 0 = stopped (startTimer)
 timerHi:        .res    TIMER_COUNT
 timerIndex:     .byte   0       ; timer being updated
 
-clearTop:       .byte   0       ; clearColor: color to clear (top pixel)
-clearBottom:    .byte   0       ;   (bottom pixel)
-bgTop:          .byte   0       ; clearColor: background (top pixel)
-bgBottom:       .byte   0       ;   (bottom pixel)
 
 soundId:        .byte   0       ; SND_* playing (valid while soundTicks > 0)
 soundTicks:     .byte   0       ; ticks left, 0 = silent
@@ -4589,10 +4815,10 @@ soundPitch:     .byte   0       ; delay count (half period ~5 * n + 30 cycles)
 soundSlide:     .byte   0       ; added to soundPitch every tick (signed)
 
 ; Sound tables, indexed by SND_*
-;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch  hop     bubble
-soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200,    50,     150
-soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5,    <-6,    <-12
-soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36,     5,      4
+;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch  hop     bubble  clunk   clink
+soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200,    50,     150,    170,    30
+soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5,    <-6,    <-12,   5,      0
+soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36,     5,      4,      6,      3
 ; jump: ~2.2KHz rising, land: ~800Hz falling thud, ride: ~520Hz tick each
 ; platform move, crack: ~2.8KHz short (ledge stepped on / about to fall),
 ; crumble: ~1.5KHz falling to ~550Hz (ledge gone), death: ~940Hz falling
@@ -4605,7 +4831,9 @@ soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,     
 ; "good" sounds), hop: ~1.8KHz rising to ~3.2KHz, a quick chirp (title
 ; friends hopping, shorter than jump), bubble: a low quick rising blub
 ; (bossRise starts each at a random pitch 120..183, ~810..540Hz, rising
-; about a third in 4 ticks)
+; about a third in 4 ticks), clunk: ~580Hz falling to ~510Hz, short and
+; low (ghost ledge turns solid / back), clink: ~2.8KHz very short (ghost
+; ledge, each second while solid)
 SOUND_COUNT = * - soundTicksTable
 .assert soundTicksTable - soundSlideTable = SOUND_COUNT, error, "sound tables differ in length"
 .assert soundSlideTable - soundPitchTable = SOUND_COUNT, error, "sound tables differ in length"
@@ -4675,6 +4903,19 @@ areaDstX:       .byte   0
 areaDstY:       .byte   0
 areaW:          .byte   0
 areaH:          .byte   0       ; pixel rows (even)
+swapX:          .byte   0       ; swapColorRect parameters
+swapY:          .byte   0
+swapW:          .byte   0       ; columns (>= 1)
+swapH:          .byte   0       ; pixel rows (>= 1, any)
+swapFromTop:    .byte   0       ; swapColorRect working values
+swapToTop:      .byte   0
+swapFromBottom: .byte   0
+swapToBottom:   .byte   0
+swapRow:        .byte   0
+swapRows:       .byte   0
+swapCols:       .byte   0
+ghostStepsLeft: .res    GHOST_COUNT ; blue2: per ghost, timer steps left, 0 = armed
+ghostIndex:     .byte   0       ; blue2: ghost being handled (GHOST_*)
 bossRiseStep:   .byte   0       ; boss1: byte rows of him showing
 bossPhase:      .byte   0       ; boss1: BOSS_PHASE_*
 removeType:     .byte   0       ; removeObjects: OBJ_* to remove
@@ -4872,8 +5113,32 @@ linePage:
 ; (levelData..levelDataEnd). See "Levels" above.
 
 ; Active level: global labels (levelBgColor, objX, background, ...) used by
-; the game. Starts as a copy of level 0; startLevel copies over it.
-.include "level0.asm"
+; the game, in free RAM at ACTIVE_LEVEL (between lo-res page 2 and the
+; binary at $2000), not in the binary: garbage until gameStart's
+; startLevel copies level 0 over it. Each label is its offset in the
+; stored level 0 (same layout for every level), so the header can change.
+ACTIVE_LEVEL    = $1000
+L0              = ACTIVE_LEVEL - level0Data::levelData  ; stored -> active
+levelData       = ACTIVE_LEVEL
+levelBgColor    = L0 + level0Data::levelBgColor
+levelSpikeColor = L0 + level0Data::levelSpikeColor
+levelStartX     = L0 + level0Data::levelStartX
+levelStartY     = L0 + level0Data::levelStartY
+levelScroll     = L0 + level0Data::levelScroll
+levelId         = L0 + level0Data::levelId
+levelShadowColor= L0 + level0Data::levelShadowColor
+objCount        = L0 + level0Data::objCount
+objType         = L0 + level0Data::objType
+objX            = L0 + level0Data::objX
+objY            = L0 + level0Data::objY
+objWidth        = L0 + level0Data::objWidth
+objColor        = L0 + level0Data::objColor
+objMin          = L0 + level0Data::objMin
+objMax          = L0 + level0Data::objMax
+objDir          = L0 + level0Data::objDir
+background      = L0 + level0Data::background
+levelDataEnd    = L0 + level0Data::levelDataEnd
+.assert ACTIVE_LEVEL + LEVEL_PAGES * 256 <= $2000, error, "active level overlaps the binary"
 
 LEVEL_PAGES = (levelDataEnd - levelData) / 256
 .assert <levelData = 0, error, "levelData must be page aligned"
@@ -4914,6 +5179,10 @@ LEVEL_PAGES = (levelDataEnd - levelData) / 256
 .include "level_green_boss.asm"
 .endproc
 
+.proc levelBlue2Data            ; ghost ledge
+.include "level_blue_2.asm"
+.endproc
+
 ; Start page of each stored level, indexed by level number (LEVEL_* =
 ; that number, for startLevel)
 levelPage:
@@ -4933,6 +5202,8 @@ LEVEL_YELLOW_1 = * - levelPage
     .byte   >levelYellow1Data::levelData    ; 6
 LEVEL_GREEN_BOSS = * - levelPage
     .byte   >levelGreenBossData::levelData  ; 7
+LEVEL_BLUE_2 = * - levelPage
+    .byte   >levelBlue2Data::levelData      ; 8
 LEVEL_COUNT = * - levelPage
 
 ; Level that follows each level (advanceLevel: EVT_LEVEL_END, the default
@@ -4941,20 +5212,21 @@ LEVEL_COUNT = * - levelPage
 levelNext:
     .byte   LEVEL_WARP          ; title
     .byte   LEVEL_BLUE_1        ; warp
-    .byte   LEVEL_PURPLE_1      ; blue_1
-    .byte   LEVEL_GREEN_1       ; purple_1
+    .byte   LEVEL_BLUE_2        ; blue_1
+    .byte   LEVEL_WARP          ; purple_1 (no boss yet: hole stays open)
     .byte   LEVEL_GREEN_2       ; green_1
     .byte   LEVEL_GREEN_BOSS    ; green_2
-    .byte   LEVEL_GREEN_BOSS    ; yellow_1
+    .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
     .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
+    .byte   LEVEL_WARP          ; blue_2 (no boss yet: hole stays open)
 .assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"
