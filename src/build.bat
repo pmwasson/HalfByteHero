@@ -29,6 +29,9 @@ python3 ..\scripts\imageConvert.py --rect 73 20 26 28 --label titleHole3 ..\imag
 ca65 -I ..\src -I ..\build -t apple2 ..\src\game.asm -l game.dis -o ..\build\game.o || exit
 cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\game.asm apple2.lib  -o hbh.apple2 -C ..\src\start2000.cfg || exit
 
+:: Levels (DATA/LEVELS: loaded into aux memory at startup)
+cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\levels.asm apple2.lib  -o levels.apple2 -C ..\src\levels.cfg || exit
+
 ::---------------------------------------------------------------------------
 :: Build disk
 ::---------------------------------------------------------------------------
@@ -37,6 +40,7 @@ cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\game.as
 copy ..\disk\template_prodos.dsk hbh.dsk  || exit
 
 ac-windows -as hbh.dsk hbh.system sys < hbh.apple2    || exit
+ac-windows -as hbh.dsk data/levels bin < levels.apple2    || exit
 
 
 :: Throw on basic

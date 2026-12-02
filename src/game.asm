@@ -4,6 +4,7 @@
 
 .include "defines.asm"
 .include "macros.asm"
+.include "levelDefs.asm"
 
 ; Debug build: 1 = include the frame time check (checkFrameTime) and the
 ; Space next-level cheat, 0 for the release build
@@ -15,12 +16,16 @@ DEBUG               = 1
 ;-----------------------------------------------------------------------------
 ; main
 ;
-; Turn on full screen low-res and start the game loop
+; Check for 128K, load the levels into aux memory, turn on full screen
+; low-res and start the game loop
 ;-----------------------------------------------------------------------------
 
 .proc   main
 
+    jsr     checkMachine        ; doesn't return unless a 128K IIe or newer
     jsr     initMachine
+    jsr     disconnectRam       ; /RAM lives in aux memory: the levels go there
+    jsr     loadLevels          ; doesn't return if DATA/LEVELS can't be read
     jsr     detectJoystick
 
     jsr     gameStart
@@ -1272,14 +1277,7 @@ PLAYFIELD_HEIGHT    = 48        ; full screen low-res
 
 COLOR_PLAYER        = $F        ; white (must be $F: drawPlayer only ORs it)
 
-OBJ_NONE            = 0         ; objType values (empty slot)
-OBJ_HPLAT           = 1         ; horizontal moving platform
-OBJ_VPLAT           = 2         ; vertical moving platform
-OBJ_CHECKPOINT      = 3         ; checkpoint column (new respawn point)
-OBJ_LEDGE           = 4         ; crumbling ledge
-OBJ_DRIP            = 5         ; drip falling from the ceiling
-OBJ_BULLET          = 6         ; bullet fired along a horizontal path
-OBJ_SWITCH          = 7         ; 3 pixel switch: posts EVT_SWITCH when pressed
+; objType values (OBJ_*) are in levelDefs.asm (the level files use them)
 
 ; Events (see postEvent / processEvents). The handler gets the id in A
 ; and the parameters in X and Y
@@ -3009,34 +3007,38 @@ setHandler:
 ;-----------------------------------------------------------------------------
 ; copyLevel
 ;
-; Copy stored level A (0..LEVEL_COUNT-1) over the active level
-; Levels are page aligned and LEVEL_PAGES pages long
-; Uses mapPtr0/1 (source) and screenPtr0/1 (destination)
+; Copy stored level A (0..LEVEL_COUNT-1) from aux memory over the active
+; level. Levels are page aligned and LEVEL_PAGES pages long.
+; Uses the ROM's AUXMOVE: reading aux (RAMRDON) also fetches code from
+; aux, so a copy loop in the binary can't do it. About 35 cycles/byte,
+; ~7 frames per level (a level start is an expected spill)
 ;-----------------------------------------------------------------------------
 
 .proc   copyLevel
 
     tax
-    lda     levelPage,x
-    sta     mapPtr1
+    lda     #0
+    sta     A1                  ; source start (aux)
+    sta     A4                  ; destination (main)
+    lda     #$FF
+    sta     A2                  ; source end (inclusive)
+    lda     auxLevelPage,x
+    sta     A1+1
+    clc
+    adc     #LEVEL_PAGES-1
+    sta     A2+1
     lda     #>levelData
-    sta     screenPtr1
-    ldy     #0
-    sty     mapPtr0
-    sty     screenPtr0
-    ldx     #LEVEL_PAGES
-loop:
-    lda     (mapPtr0),y
-    sta     (screenPtr0),y
-    iny
-    bne     loop
-    inc     mapPtr1             ; next page
-    inc     screenPtr1
-    dex
-    bne     loop
-    rts
+    sta     A4+1
+    clc                         ; aux -> main
+    jmp     AUXMOVE             ; tail call
 
 .endproc
+
+; Aux memory page of each stored level, indexed by level number
+auxLevelPage:
+.repeat LEVEL_COUNT, i
+    .byte   >(AUX_LEVELS + i * LEVEL_SIZE)
+.endrepeat
 
 ;-----------------------------------------------------------------------------
 ; Player hooks (sounds for frequent player actions; not events)
@@ -4722,6 +4724,240 @@ next:
 .endproc
 
 ;-----------------------------------------------------------------------------
+; checkMachine
+;
+; Needs an Apple IIe or newer (ProDOS MACHID bit 7 = 0 on a II or II+)
+; with 128K (the levels live in aux memory; MACHID bits 5-4 = %11).
+; Otherwise: a message, then quit on a key press (doesn't return).
+; When it passes: clears the text screen and prints the loading message
+;-----------------------------------------------------------------------------
+
+.proc   checkMachine
+
+    lda     MACHID
+    bpl     tooOld              ; II or II+
+    and     #MACHID_MEMORY
+    cmp     #MACHID_128K
+    bne     no128K
+
+    jsr     textScreen          ; lowercase is fine: it's a IIe or newer
+    jsr     inlinePrint
+    .byte   "Loading Half Byte Hero levels...",0
+    rts
+
+tooOld:
+    jsr     textScreen
+    jsr     inlinePrint         ; uppercase: a II or II+ has no lowercase
+    .byte   "HALF BYTE HERO REQUIRES AN APPLE IIE",13
+    .byte   "OR NEWER.",13,13,0
+    jmp     pressKeyToExit
+
+no128K:
+    jsr     textScreen
+    jsr     inlinePrint
+    .byte   "HALF BYTE HERO NEEDS A 128K APPLE IIE,",13
+    .byte   "IIC OR IIGS.",13,13,0
+    jmp     pressKeyToExit
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; disconnectRam
+;
+; ProDOS's /RAM disk (slot 3 drive 2) keeps its blocks in aux memory, where
+; the levels go. Disconnect it (ProDOS 8 Technical Reference 5.2.2.3) so
+; nothing reads a /RAM directory the levels overwrote: point its driver
+; at NODEV and remove its unit ($B3 with AND #$F3) from DEVLST. Not
+; reconnected on quit: /RAM is gone until the next boot
+;-----------------------------------------------------------------------------
+
+.proc   disconnectRam
+
+    lda     DEVADR32            ; no /RAM driver?
+    cmp     NODEV
+    bne     find
+    lda     DEVADR32+1
+    cmp     NODEV+1
+    beq     done
+
+find:
+    ldx     DEVCNT              ; last entry
+findLoop:
+    lda     DEVLST,x
+    and     #$F3
+    cmp     #$B3                ; slot 3 drive 2, /RAM's id
+    beq     remove
+    dex
+    bpl     findLoop
+    rts                         ; not in the list: leave the driver alone
+
+remove:
+    lda     DEVLST+1,x          ; close the gap
+    sta     DEVLST,x
+    cpx     DEVCNT
+    beq     removed
+    inx
+    bne     remove
+removed:
+    dec     DEVCNT
+    lda     NODEV
+    sta     DEVADR32
+    lda     NODEV+1
+    sta     DEVADR32+1
+done:
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; loadLevels
+;
+; Read DATA/LEVELS (levels.asm: LEVEL_COUNT levels of LEVEL_SIZE bytes,
+; in level order) one level at a time into the active level's memory and
+; copy each to aux memory at AUX_LEVELS + level * LEVEL_SIZE. On an error:
+; a message with the ProDOS error code, then quit on a key press
+; (doesn't return). Call before gameStart (it overwrites the active level)
+;-----------------------------------------------------------------------------
+
+LEVEL_FILE_BUFFER   = $0C00     ; ProDOS 1K file buffer (free: between lo-res page 2 and the active level)
+ERR_EOF             = $4C       ; ProDOS end of file error (file too short)
+
+.proc   loadLevels
+
+    jsr     MLI
+    .byte   CMD_OPEN
+    .word   openParams
+    bcs     error
+
+    lda     openParams+5        ; reference number
+    sta     readParams+1
+    sta     closeParams+1
+
+    lda     #>AUX_LEVELS
+    sta     auxPage
+    lda     #LEVEL_COUNT
+    sta     levelsLeft
+
+levelLoop:
+    jsr     MLI
+    .byte   CMD_READ
+    .word   readParams
+    bcs     error
+    lda     readParams+6        ; whole level read?
+    cmp     #<LEVEL_SIZE
+    bne     short
+    lda     readParams+7
+    cmp     #>LEVEL_SIZE
+    bne     short
+
+    ; Copy it to aux: writes go to aux (RAMWRTON), reads and code fetches
+    ; stay in main
+    lda     #>levelData
+    sta     mapPtr1
+    lda     auxPage
+    sta     screenPtr1
+    ldy     #0
+    sty     mapPtr0
+    sty     screenPtr0
+    ldx     #LEVEL_PAGES
+    sta     CLR80COL            ; 80STORE off: RAMWRT covers all of $0200-$BFFF
+    sta     RAMWRTON
+copyLoop:
+    lda     (mapPtr0),y
+    sta     (screenPtr0),y
+    iny
+    bne     copyLoop
+    inc     mapPtr1             ; next page
+    inc     screenPtr1
+    dex
+    bne     copyLoop
+    sta     RAMWRTOFF
+    lda     screenPtr1          ; the next level follows
+    sta     auxPage
+
+    dec     levelsLeft
+    bne     levelLoop
+
+    jsr     MLI
+    .byte   CMD_CLOSE
+    .word   closeParams
+    bcs     error
+    rts
+
+short:
+    lda     #ERR_EOF
+error:
+    pha                         ; A = ProDOS error code
+    jsr     textScreen
+    jsr     inlinePrint
+    .byte   "CAN'T LOAD DATA/LEVELS (ERROR $",0
+    pla
+    jsr     PRBYTE
+    jsr     inlinePrint
+    .byte   ")",13,13,0
+    jmp     pressKeyToExit
+
+openParams:
+    .byte   3                   ; 3 parameters
+    .word   fileName            ; pathname (relative to the prefix)
+    .word   LEVEL_FILE_BUFFER   ; ProDOS buffer
+    .byte   0                   ; reference number (returned)
+
+readParams:
+    .byte   4                   ; 4 parameters
+    .byte   0                   ; reference number
+    .word   levelData           ; read into the active level
+    .word   LEVEL_SIZE          ; request count
+    .word   0                   ; transfer count (returned)
+
+closeParams:
+    .byte   1                   ; 1 parameter
+    .byte   0                   ; reference number
+
+fileName:
+    .byte   fileNameEnd - fileName - 1
+    .byte   "DATA/LEVELS"
+fileNameEnd:
+
+auxPage:        .byte   0       ; aux page of the next level
+levelsLeft:     .byte   0       ; levels still to read
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; textScreen
+;
+; 40 column text page 1, cleared (for the startup error messages)
+;-----------------------------------------------------------------------------
+
+.proc   textScreen
+
+    sta     TXTSET
+    sta     LOWSCR
+    jmp     HOME                ; tail call
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; pressKeyToExit
+;
+; Print "PRESS ANY KEY TO EXIT", wait for a key and quit to ProDOS
+; (doesn't return)
+;-----------------------------------------------------------------------------
+
+.proc   pressKeyToExit
+
+    jsr     inlinePrint
+    .byte   "PRESS ANY KEY TO EXIT",0
+    bit     KBDSTRB             ; ignore a key pressed earlier
+    jsr     RDKEY
+    jmp     quit
+
+.endproc
+
+.include "inline_print.asm"
+
+;-----------------------------------------------------------------------------
 ; Quit
 ;
 ;   Exit to ProDos
@@ -5048,6 +5284,35 @@ jumpVelEnd:
 .assert jumpVelEnd - jumpVelHi = JUMP_LEN, error, "jumpVelHi length != JUMP_LEN"
 
 
+; Level tables (not aligned: kept before the aligned lookup tables, in
+; what would otherwise be padding)
+
+; Level that follows each level (advanceLevel: EVT_LEVEL_END, the default
+; for falling off, and the Space cheat), indexed by level number. The warp
+; level's holes pick their own (warpLevel); its entry is for the cheat
+levelNext:
+    .byte   LEVEL_WARP          ; title
+    .byte   LEVEL_BLUE_1        ; warp
+    .byte   LEVEL_BLUE_2        ; blue_1
+    .byte   LEVEL_WARP          ; purple_1 (no boss yet: hole stays open)
+    .byte   LEVEL_GREEN_2       ; green_1
+    .byte   LEVEL_GREEN_BOSS    ; green_2
+    .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
+    .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
+    .byte   LEVEL_WARP          ; blue_2 (no boss yet: hole stays open)
+.assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
+
+; Event handler of each level, indexed by levelId (the --id given to
+; imageConvert.py in build.bat). Ids without an entry get
+; defaultEventHandler. Keep the two tables in step
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
+levelHandlerEnd:
+LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
+.assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"
+
+
 ;-----------------------------------------------------------------------------
 ; Lookup Tables
 ;-----------------------------------------------------------------------------
@@ -5109,124 +5374,25 @@ linePage:
 ; Level Data
 ;-----------------------------------------------------------------------------
 
-; Each generated level file starts with .align 256 and is the same size
-; (levelData..levelDataEnd). See "Levels" above.
-
 ; Active level: global labels (levelBgColor, objX, background, ...) used by
 ; the game, in free RAM at ACTIVE_LEVEL (between lo-res page 2 and the
-; binary at $2000), not in the binary: garbage until gameStart's
-; startLevel copies level 0 over it. Each label is its offset in the
-; stored level 0 (same layout for every level), so the header can change.
+; binary at $2000), not in the binary: level0.asm is assembled into the
+; ACTIVE segment (start2000.cfg: a memory area with no file), so its
+; labels get their addresses there but its bytes aren't written, and the
+; labels follow any header change. Garbage until gameStart's startLevel
+; copies level 0 over it (loadLevels also uses it as its read buffer).
+; The stored levels are in DATA/LEVELS (levels.asm), loaded into aux
+; memory at AUX_LEVELS.
 ACTIVE_LEVEL    = $1000
-L0              = ACTIVE_LEVEL - level0Data::levelData  ; stored -> active
-levelData       = ACTIVE_LEVEL
-levelBgColor    = L0 + level0Data::levelBgColor
-levelSpikeColor = L0 + level0Data::levelSpikeColor
-levelStartX     = L0 + level0Data::levelStartX
-levelStartY     = L0 + level0Data::levelStartY
-levelScroll     = L0 + level0Data::levelScroll
-levelId         = L0 + level0Data::levelId
-levelShadowColor= L0 + level0Data::levelShadowColor
-objCount        = L0 + level0Data::objCount
-objType         = L0 + level0Data::objType
-objX            = L0 + level0Data::objX
-objY            = L0 + level0Data::objY
-objWidth        = L0 + level0Data::objWidth
-objColor        = L0 + level0Data::objColor
-objMin          = L0 + level0Data::objMin
-objMax          = L0 + level0Data::objMax
-objDir          = L0 + level0Data::objDir
-background      = L0 + level0Data::background
-levelDataEnd    = L0 + level0Data::levelDataEnd
-.assert ACTIVE_LEVEL + LEVEL_PAGES * 256 <= $2000, error, "active level overlaps the binary"
 
-LEVEL_PAGES = (levelDataEnd - levelData) / 256
-.assert <levelData = 0, error, "levelData must be page aligned"
-.assert (levelDataEnd - levelData) .mod 256 = 0, error, "level size must be whole pages"
-
-; Stored levels: each in its own scope so the labels don't clash
-; (e.g. levelWarpData::levelData)
-
-.proc level0Data                ; title
+codeOrg = *                     ; .org isn't per segment: restored below
+.pushseg
+.segment "ACTIVE"
+.org    ACTIVE_LEVEL
 .include "level0.asm"
-.endproc
+.popseg
+.org    codeOrg
 
-.proc levelWarpData             ; pick a world
-.include "level_warp.asm"
-.endproc
-
-.proc levelBlue1Data
-.include "level_blue_1.asm"
-.endproc
-
-.proc levelPurple1Data
-.include "level_purple_1.asm"
-.endproc
-
-.proc levelGreen1Data
-.include "level_green_1.asm"
-.endproc
-
-.proc levelGreen2Data
-.include "level_green_2.asm"
-.endproc
-
-.proc levelYellow1Data
-.include "level_yellow_1.asm"
-.endproc
-
-.proc levelGreenBossData        ; boss level
-.include "level_green_boss.asm"
-.endproc
-
-.proc levelBlue2Data            ; ghost ledge
-.include "level_blue_2.asm"
-.endproc
-
-; Start page of each stored level, indexed by level number (LEVEL_* =
-; that number, for startLevel)
-levelPage:
-LEVEL_TITLE = * - levelPage
-    .byte   >level0Data::levelData          ; 0
-LEVEL_WARP = * - levelPage
-    .byte   >levelWarpData::levelData       ; 1
-LEVEL_BLUE_1 = * - levelPage
-    .byte   >levelBlue1Data::levelData      ; 2
-LEVEL_PURPLE_1 = * - levelPage
-    .byte   >levelPurple1Data::levelData    ; 3
-LEVEL_GREEN_1 = * - levelPage
-    .byte   >levelGreen1Data::levelData     ; 4
-LEVEL_GREEN_2 = * - levelPage
-    .byte   >levelGreen2Data::levelData     ; 5
-LEVEL_YELLOW_1 = * - levelPage
-    .byte   >levelYellow1Data::levelData    ; 6
-LEVEL_GREEN_BOSS = * - levelPage
-    .byte   >levelGreenBossData::levelData  ; 7
-LEVEL_BLUE_2 = * - levelPage
-    .byte   >levelBlue2Data::levelData      ; 8
-LEVEL_COUNT = * - levelPage
-
-; Level that follows each level (advanceLevel: EVT_LEVEL_END, the default
-; for falling off, and the Space cheat), indexed by level number. The warp
-; level's holes pick their own (warpLevel); its entry is for the cheat
-levelNext:
-    .byte   LEVEL_WARP          ; title
-    .byte   LEVEL_BLUE_1        ; warp
-    .byte   LEVEL_BLUE_2        ; blue_1
-    .byte   LEVEL_WARP          ; purple_1 (no boss yet: hole stays open)
-    .byte   LEVEL_GREEN_2       ; green_1
-    .byte   LEVEL_GREEN_BOSS    ; green_2
-    .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
-    .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
-    .byte   LEVEL_WARP          ; blue_2 (no boss yet: hole stays open)
-.assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
-
-; Event handler of each level, indexed by levelId (the --id given to
-; imageConvert.py in build.bat). Ids without an entry get
-; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
-levelHandlerEnd:
-LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
-.assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"
+.assert levelData = ACTIVE_LEVEL, error, "active level not at ACTIVE_LEVEL"
+.assert levelDataEnd - levelData = LEVEL_SIZE, error, "level size doesn't match LEVEL_SIZE"
+.assert ACTIVE_LEVEL + LEVEL_SIZE <= $2000, error, "active level overlaps the binary"

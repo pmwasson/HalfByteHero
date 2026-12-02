@@ -28,6 +28,9 @@ planned, so the player must not follow the friend out.
   `disk\hbh.dsk` and launches AppleWin.
 - To just check that it assembles, from `build\`:
   `cmd /c "cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\game.asm apple2.lib -o hbh.apple2 -C ..\src\start2000.cfg"`
+  and the levels file the same way with `levels.asm`, `-o levels.apple2`
+  and `-C ..\src\levels.cfg`.
+- The disk gets `HBH.SYSTEM` and `DATA/LEVELS` (BIN) via `ac-windows -as`.
 - Run conversions through `cmd /c` with `>`: PowerShell's `>` writes a BOM
   that breaks ca65.
 - cl65's `-I` is for C only; assembler includes need `--asm-include-dir`.
@@ -82,6 +85,16 @@ planned, so the player must not follow the friend out.
   so levels can start in mid-air.
 - **Vsync:** IIe, IIc and IIgs (detected in `initMachine`). The II+ is
   deliberately not supported.
+- **128K IIe or newer required** (levels live in aux memory). `main`:
+  `checkMachine` (ProDOS `MACHID` bit 7 = 0 → II/II+: "…REQUIRES AN
+  APPLE IIE OR NEWER."; bits 5–4 ≠ %11 → "…NEEDS A 128K APPLE IIE, IIC
+  OR IIGS."; each then "PRESS ANY KEY TO EXIT" and `quit`; error
+  messages uppercase so a II/II+ can show them. On success it clears the
+  text screen and prints "Loading Half Byte Hero levels..." (lowercase
+  OK on a IIe+)), `initMachine`, `disconnectRam` (removes `/RAM`, slot 3
+  drive 2, from `DEVLST` and points its driver at `NODEV`, ProDOS 8 Tech
+  Ref 5.2.2.3; not reconnected on quit), `loadLevels`, `detectJoystick`,
+  `gameStart`. Startup messages use `inlinePrint` (`inline_print.asm`).
 - **Input:** joystick X read with "paddle taps" inside `drawScreen`.
   `detectJoystick` (PREAD = 255 → none) decides whether paddle input is used.
   Keyboard: arrows move (held while any key is down), Return = respawn,
@@ -118,7 +131,7 @@ planned, so the player must not follow the friend out.
   drawing and calls `jmp (eventHandler)` with A/X/Y until the queue is
   empty (handlers may post more; same tick).
 - Each level's header `levelId` (from `--id N` in `build.bat`) indexes
-  `levelHandlerLo/Hi` (next to `levelPage`); missing ids get
+  `levelHandlerLo/Hi` (next to `levelNext`); missing ids get
   `defaultEventHandler`. `startLevel` empties the queue, stops the timers,
   unlocks the controls, sets `eventHandler` and posts `EVT_LEVEL_START`, so
   handlers can call it.
@@ -223,8 +236,9 @@ planned, so the player must not follow the friend out.
   `EVT_FALL_OFF` (`warpFallOff`) picks the next level by column:
   0–9 green_1, 10–19 blue_1, 20–29 purple_1, 30+ yellow_1 (`warpLevel`,
   `WARP_HOLE_WIDTH`=10), with `SND_LEVEL`. The `LEVEL_*` constants
-  (`LEVEL_GREEN_1`, …) are defined in `levelPage`.
-- **levelNext** (next to `levelPage`, one entry per level, asserted):
+  (`LEVEL_GREEN_1`, …) are the `.enum` in `levelDefs.asm`.
+- **levelNext** (with `levelHandlerLo/Hi` just before the page-aligned
+  `lineOffset` table, so they fill its padding; one entry per level, asserted):
   the level `advanceLevel` goes to (falling off by default, the Space
   cheat). green_1 → green_2 → green_boss; blue_1 → blue_2; bosses → warp;
   blue_2, purple_1, yellow_1 → warp for now (no bosses yet, so their holes
@@ -270,16 +284,31 @@ planned, so the player must not follow the friend out.
   tables (`objType`, `objX`, `objY`, `objWidth`, `objColor`, `objMin`,
   `objMax`, `objDir`) of `OBJ_TABLE_SIZE = 30` entries each = 248 bytes.
   8 bytes left for new header state; add new bytes after
-  `levelShadowColor` (and an equate for the active level in game.asm).
+  `levelShadowColor` (the active level's labels follow automatically).
 - The active level lives at `ACTIVE_LEVEL` = `$1000`–`$1CFF` (free RAM
-  between lo-res page 2 and the binary), not in the binary: its global
-  labels (`levelBgColor`, `objX`, `background`, …) are equates =
-  `$1000` + the field's offset in `level0Data`, so they follow header
-  changes (a new header field needs a line there). Garbage until
-  `gameStart` → `startLevel(0)` copies level 0 in. Stored levels are included inside `.proc levelNData`, listed in
-  `levelPage` (gives `LEVEL_COUNT`). `startLevel(A)` → `copyLevel` →
-  reset queue/timers, pick handler → `initObjects` → player start →
-  `playerInit` → post `EVT_LEVEL_START`.
+  between lo-res page 2 and the binary), not in the binary: game.asm
+  includes `level0.asm` in the `ACTIVE` segment (`start2000.cfg`: memory
+  area at `$1000` with `file = ""`), so its global labels (`levelBgColor`,
+  `objX`, `background`, …) get real addresses but no bytes are written.
+  ca65's `.org` isn't per segment, so the code saves `codeOrg = *` and
+  restores `.org codeOrg` after the include. Garbage until `gameStart` →
+  `startLevel(0)` copies level 0 in.
+- **Stored levels** are in `DATA/LEVELS` (BIN, `src/levels.asm` →
+  `build\levels.apple2`, `src/levels.cfg`): each level inside its
+  `.proc levelNData`, back to back in level order, `LEVEL_SIZE` = `$D00`
+  each (a `Level` macro line per level asserts size and position).
+  `src/levelDefs.asm` (included by both) has `OBJ_*`, `LEVEL_SIZE/PAGES`,
+  the `LEVEL_*` enum + `LEVEL_COUNT`, and `AUX_LEVELS` = `$0800`.
+  `loadLevels` at boot: OPEN `DATA/LEVELS` (relative to the prefix, file
+  buffer `LEVEL_FILE_BUFFER` = `$0C00`), READ each level into `$1000`,
+  copy it to aux with a `RAMWRTON` page loop (`CLR80COL` first); an MLI
+  error (or a short read = `$4C`) prints "CAN'T LOAD DATA/LEVELS (ERROR
+  $xx)" and quits on a key. `startLevel(A)` → `copyLevel` (ROM `AUXMOVE`
+  aux → main from `auxLevelPage`, ~35 cycles/byte, ~7 frames: code in
+  main can't run with `RAMRDON`; a faster stack-page copy loop was
+  offered if the pause is noticeable) → reset queue/timers, pick handler
+  → `initObjects` → player start → `playerInit` → post
+  `EVT_LEVEL_START`.
 - Order (= ids 0–8): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
   5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`,
@@ -294,13 +323,15 @@ planned, so the player must not follow the friend out.
   with dark blue / brown / purple walls. Ghost (shadow) pink / solid
   medium blue in level_blue_2.
 - **Add a level:** PNG in `images\`, a line in `build.bat` with a new
-  unique `--id`, a `.proc levelNData` include and a `levelPage` entry in
-  `game.asm`, and a `levelHandlerLo/Hi` entry for its id.
-- **Memory:** the binary loads at `$2000`, 37726 bytes incl. the `$3A`
-  byte header, code + data ending at `$B324`. ~3K free below ProDOS
-  (`$BF00`): not enough for another level (`$D00`). If it runs out:
-  load levels from disk (one file, `SET_MARK` to level × `$D00`), and/or RLE
-  compress (~800 bytes/level estimated).
+  unique `--id`; in `levels.asm` a `.proc levelNData` include and a
+  `Level` line; a `LEVEL_*` entry at the same position in the
+  `levelDefs.asm` enum; a `levelNext` entry and a `levelHandlerLo/Hi`
+  entry for its id in `game.asm`.
+- **Memory:** the binary loads at `$2000`, 8042 bytes incl. the `$3A`
+  byte header, code + data ending at `$3F2F` (lots free below `$BF00`).
+  Aux `$0800`–`$BFFF` holds 14 levels (9 used; asserted in
+  `levelDefs.asm`). More: RLE compress (~800 bytes/level estimated) or
+  the aux language card.
 
 ## Level PNG format (scripts/imageConvert.py --level)
 

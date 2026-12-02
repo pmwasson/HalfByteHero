@@ -1,0 +1,77 @@
+;-----------------------------------------------------------------------------
+; Paul Wasson - 2026
+;-----------------------------------------------------------------------------
+; Level data file (DATA/LEVELS on the disk)
+;
+; Every level, back to back in level number order (LEVEL_* in
+; levelDefs.asm), LEVEL_SIZE bytes each. game.asm's loadLevels reads the
+; file into aux memory at AUX_LEVELS at boot; startLevel copies one level
+; to the active level in main memory.
+;
+; Add a level: its PNG and a line in build.bat (generates build\name.asm),
+; a .proc below, a LEVEL_* entry in levelDefs.asm (same position) and a
+; Level macro line at the end.
+;-----------------------------------------------------------------------------
+
+.include "levelDefs.asm"
+
+.segment "CODE"
+
+; Each level in its own scope so the labels don't clash
+; (e.g. levelWarpData::levelData)
+
+.proc level0Data                ; title
+.include "level0.asm"
+.endproc
+
+.proc levelWarpData             ; pick a world
+.include "level_warp.asm"
+.endproc
+
+.proc levelBlue1Data
+.include "level_blue_1.asm"
+.endproc
+
+.proc levelPurple1Data
+.include "level_purple_1.asm"
+.endproc
+
+.proc levelGreen1Data
+.include "level_green_1.asm"
+.endproc
+
+.proc levelGreen2Data
+.include "level_green_2.asm"
+.endproc
+
+.proc levelYellow1Data
+.include "level_yellow_1.asm"
+.endproc
+
+.proc levelGreenBossData        ; boss level
+.include "level_green_boss.asm"
+.endproc
+
+.proc levelBlue2Data            ; ghost ledge
+.include "level_blue_2.asm"
+.endproc
+
+levelsEnd:
+
+; Check each level's size and that it sits at its LEVEL_* number
+.macro  Level scope, number
+    .assert scope::levelDataEnd - scope::levelData = LEVEL_SIZE, error, .sprintf("%s: wrong size", .string(scope))
+    .assert scope::levelData - level0Data::levelData = number * LEVEL_SIZE, error, .sprintf("%s: not at its LEVEL_* number", .string(scope))
+.endmacro
+
+    Level   level0Data,         LEVEL_TITLE
+    Level   levelWarpData,      LEVEL_WARP
+    Level   levelBlue1Data,     LEVEL_BLUE_1
+    Level   levelPurple1Data,   LEVEL_PURPLE_1
+    Level   levelGreen1Data,    LEVEL_GREEN_1
+    Level   levelGreen2Data,    LEVEL_GREEN_2
+    Level   levelYellow1Data,   LEVEL_YELLOW_1
+    Level   levelGreenBossData, LEVEL_GREEN_BOSS
+    Level   levelBlue2Data,     LEVEL_BLUE_2
+
+.assert levelsEnd - level0Data::levelData = LEVEL_COUNT * LEVEL_SIZE, error, "a level is missing a Level line or LEVEL_* entry"

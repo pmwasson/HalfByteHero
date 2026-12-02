@@ -69,7 +69,8 @@ or to the last checkpoint you touched.
 
 ## System requirements
 
-- **Apple IIe**, **Apple IIc** or **Apple IIgs** (64K or more)
+- **Apple IIe** (128K), **Apple IIc** or **Apple IIgs**: the levels are
+  kept in auxiliary memory, so 128K is required
 - One 5.25" floppy drive, or any ProDOS-compatible storage
 - Joystick optional
 - The Apple II and II+ are **not supported**: they have no way for the
@@ -154,9 +155,11 @@ To add a level:
 1. Draw the PNG in `images/`.
 2. Add a conversion line for it to `src/build.bat`, with a new unique
    `--id N`.
-3. In `src/game.asm`, include it in a new `.proc levelNData` and add it
-   to the `levelPage` table (the order there is the play order).
-4. Add an entry for its id to `levelHandlerLo` and `levelHandlerHi`:
+3. In `src/levels.asm`, include it in a new `.proc levelNData` and add a
+   `Level` line for it; add its `LEVEL_*` name at the same position in
+   the list in `src/levelDefs.asm`.
+4. In `src/game.asm`, add its `levelNext` entry (the level that follows
+   it) and an entry for its id to `levelHandlerLo` and `levelHandlerHi`:
    `defaultEventHandler`, or the level's own event handler if it needs
    special behavior (switches, scenes, music).
 

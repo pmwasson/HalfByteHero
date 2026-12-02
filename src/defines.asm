@@ -131,6 +131,13 @@ ROMID_FBC0      := $FBC0    ; $EA=IIe, $E0=enhanced IIe/IIgs, $00=IIc
 ; PRODOS
 ;---------------------------------------------------------
 MLI             := $BF00    ; PRODOS MLI call
+NODEV           := $BF10    ; "no device connected" driver vector
+DEVADR32        := $BF26    ; slot 3 drive 2 driver vector (/RAM)
+DEVCNT          := $BF31    ; number of devices - 1
+DEVLST          := $BF32    ; active device list (unit numbers)
+MACHID          := $BF98    ; machine id byte (bit 7 = 0: II or II+)
+MACHID_MEMORY   = %00110000 ; MACHID memory bits
+MACHID_128K     = %00110000 ; ... = 128K
 CMD_QUIT        = $65
 CMD_CREATE      = $C0
 CMD_OPEN        = $C8
