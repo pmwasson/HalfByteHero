@@ -16,16 +16,14 @@ DEBUG               = 1
 ;-----------------------------------------------------------------------------
 ; main
 ;
-; Check for 128K, load the levels into aux memory, turn on full screen
-; low-res and start the game loop
+; Check for a IIe or newer, turn on full screen low-res and start the
+; game loop
 ;-----------------------------------------------------------------------------
 
 .proc   main
 
-    jsr     checkMachine        ; doesn't return unless a 128K IIe or newer
+    jsr     checkMachine        ; doesn't return unless a IIe or newer
     jsr     initMachine
-    jsr     disconnectRam       ; /RAM lives in aux memory: the levels go there
-    jsr     loadLevels          ; doesn't return if DATA/LEVELS can't be read
     jsr     detectJoystick
 
     jsr     gameStart
@@ -3007,38 +3005,87 @@ setHandler:
 ;-----------------------------------------------------------------------------
 ; copyLevel
 ;
-; Copy stored level A (0..LEVEL_COUNT-1) from aux memory over the active
-; level. Levels are page aligned and LEVEL_PAGES pages long.
-; Uses the ROM's AUXMOVE: reading aux (RAMRDON) also fetches code from
-; aux, so a copy loop in the binary can't do it. About 35 cycles/byte,
-; ~7 frames per level (a level start is an expected spill)
+; Unpack stored level A (0..LEVEL_COUNT-1) over the active level, from its
+; RLE stream (levelPackLo/Hi, levelsPacked.asm from packLevels.py).
+; Tokens: control byte C
+;   $00-$7F  literal: the next C+1 bytes copied as is
+;   $80-$FF  run: the next byte repeated (C & $7F) + 2 times
+; until the active level is full (levelDataEnd, page aligned: no end
+; marker). ~18 cycles per literal byte, ~13 per run byte, ~40 per token
+; Uses mapPtr0/1 (source) and screenPtr0/1 (destination)
 ;-----------------------------------------------------------------------------
+
+.assert <levelDataEnd = 0, error, "copyLevel stops at a page boundary"
 
 .proc   copyLevel
 
     tax
-    lda     #0
-    sta     A1                  ; source start (aux)
-    sta     A4                  ; destination (main)
-    lda     #$FF
-    sta     A2                  ; source end (inclusive)
-    lda     auxLevelPage,x
-    sta     A1+1
-    clc
-    adc     #LEVEL_PAGES-1
-    sta     A2+1
+    lda     levelPackLo,x
+    sta     mapPtr0
+    lda     levelPackHi,x
+    sta     mapPtr1
+    lda     #<levelData
+    sta     screenPtr0
     lda     #>levelData
-    sta     A4+1
-    clc                         ; aux -> main
-    jmp     AUXMOVE             ; tail call
+    sta     screenPtr1
+
+token:
+    ldy     #0
+    lda     (mapPtr0),y         ; control byte
+    bmi     run
+
+    tax                         ; literal: C+1 bytes
+    inc     mapPtr0             ; skip the control byte
+    bne     literal
+    inc     mapPtr1
+literal:
+    lda     (mapPtr0),y
+    sta     (screenPtr0),y
+    iny
+    dex
+    bpl     literal             ; C <= $7F, so X goes C..0
+    tya                         ; source += C+1
+    clc
+    adc     mapPtr0
+    sta     mapPtr0
+    bcc     advance
+    inc     mapPtr1
+    bcs     advance             ; always
+
+run:
+    and     #$7F                ; X = count - 2
+    tax
+    iny
+    lda     (mapPtr0),y         ; the byte to repeat
+    ldy     #0
+runLoop:
+    sta     (screenPtr0),y      ; X+1 times...
+    iny
+    dex
+    bpl     runLoop
+    sta     (screenPtr0),y      ; ...plus 1 = count
+    iny
+    lda     mapPtr0             ; source += 2
+    clc
+    adc     #2
+    sta     mapPtr0
+    bcc     advance
+    inc     mapPtr1
+
+advance:
+    tya                         ; destination += Y bytes written
+    clc
+    adc     screenPtr0
+    sta     screenPtr0
+    bcc     :+
+    inc     screenPtr1
+:
+    lda     screenPtr1
+    cmp     #>levelDataEnd
+    bcc     token               ; not full yet
+    rts
 
 .endproc
-
-; Aux memory page of each stored level, indexed by level number
-auxLevelPage:
-.repeat LEVEL_COUNT, i
-    .byte   >(AUX_LEVELS + i * LEVEL_SIZE)
-.endrepeat
 
 ;-----------------------------------------------------------------------------
 ; Player hooks (sounds for frequent player actions; not events)
@@ -4540,14 +4587,14 @@ GHOST_STEPS         = GHOST_SECONDS - 1 + GHOST_QUICK_STEPS ; timer steps in all
 GHOST_LEDGE         = 0         ; ghost numbers (rows in the ghost* tables)
 GHOST_DOORS         = 1
 ;                       ledge   doors
-ghostSwitchX:   .byte   19,     71      ; objX of the switch that starts it
+ghostSwitchX:   .byte   22,     71      ; objX of the switch that starts it
 ghostFrom:      .byte   $B,     $6      ; color while armed: pink / medium blue
 ghostTo:        .byte   $6,     $B      ; color while running: medium blue
                                         ;   (= the doors, only in the other
                                         ;   rectangle) / pink (open)
-ghostRectX:     .byte   18,     15      ; ledge: the 3 platforms, columns
-ghostRectY:     .byte   11,     32      ;   18..60, row 11; doors: columns
-ghostRectW:     .byte   43,     45      ;   15..59, rows 32..40
+ghostRectX:     .byte   20,     15      ; ledge: the 3 platforms, columns
+ghostRectY:     .byte   11,     32      ;   20..60, row 11; doors: columns
+ghostRectW:     .byte   41,     45      ;   15..59, rows 32..40
 ghostRectH:     .byte   1,      9
 GHOST_COUNT = * - ghostRectH
 .assert ghostRectH - ghostRectW = GHOST_COUNT, error, "ghost tables differ in length"
@@ -4726,23 +4773,14 @@ next:
 ;-----------------------------------------------------------------------------
 ; checkMachine
 ;
-; Needs an Apple IIe or newer (ProDOS MACHID bit 7 = 0 on a II or II+)
-; with 128K (the levels live in aux memory; MACHID bits 5-4 = %11).
-; Otherwise: a message, then quit on a key press (doesn't return).
-; When it passes: clears the text screen and prints the loading message
+; Needs an Apple IIe or newer for vsync (ProDOS MACHID bit 7 = 0 on a II
+; or II+). Otherwise: a message, then quit on a key press (doesn't return)
 ;-----------------------------------------------------------------------------
 
 .proc   checkMachine
 
     lda     MACHID
     bpl     tooOld              ; II or II+
-    and     #MACHID_MEMORY
-    cmp     #MACHID_128K
-    bne     no128K
-
-    jsr     textScreen          ; lowercase is fine: it's a IIe or newer
-    jsr     inlinePrint
-    .byte   "Loading Half Byte Hero levels...",0
     rts
 
 tooOld:
@@ -4751,176 +4789,6 @@ tooOld:
     .byte   "HALF BYTE HERO REQUIRES AN APPLE IIE",13
     .byte   "OR NEWER.",13,13,0
     jmp     pressKeyToExit
-
-no128K:
-    jsr     textScreen
-    jsr     inlinePrint
-    .byte   "HALF BYTE HERO NEEDS A 128K APPLE IIE,",13
-    .byte   "IIC OR IIGS.",13,13,0
-    jmp     pressKeyToExit
-
-.endproc
-
-;-----------------------------------------------------------------------------
-; disconnectRam
-;
-; ProDOS's /RAM disk (slot 3 drive 2) keeps its blocks in aux memory, where
-; the levels go. Disconnect it (ProDOS 8 Technical Reference 5.2.2.3) so
-; nothing reads a /RAM directory the levels overwrote: point its driver
-; at NODEV and remove its unit ($B3 with AND #$F3) from DEVLST. Not
-; reconnected on quit: /RAM is gone until the next boot
-;-----------------------------------------------------------------------------
-
-.proc   disconnectRam
-
-    lda     DEVADR32            ; no /RAM driver?
-    cmp     NODEV
-    bne     find
-    lda     DEVADR32+1
-    cmp     NODEV+1
-    beq     done
-
-find:
-    ldx     DEVCNT              ; last entry
-findLoop:
-    lda     DEVLST,x
-    and     #$F3
-    cmp     #$B3                ; slot 3 drive 2, /RAM's id
-    beq     remove
-    dex
-    bpl     findLoop
-    rts                         ; not in the list: leave the driver alone
-
-remove:
-    lda     DEVLST+1,x          ; close the gap
-    sta     DEVLST,x
-    cpx     DEVCNT
-    beq     removed
-    inx
-    bne     remove
-removed:
-    dec     DEVCNT
-    lda     NODEV
-    sta     DEVADR32
-    lda     NODEV+1
-    sta     DEVADR32+1
-done:
-    rts
-
-.endproc
-
-;-----------------------------------------------------------------------------
-; loadLevels
-;
-; Read DATA/LEVELS (levels.asm: LEVEL_COUNT levels of LEVEL_SIZE bytes,
-; in level order) one level at a time into the active level's memory and
-; copy each to aux memory at AUX_LEVELS + level * LEVEL_SIZE. On an error:
-; a message with the ProDOS error code, then quit on a key press
-; (doesn't return). Call before gameStart (it overwrites the active level)
-;-----------------------------------------------------------------------------
-
-LEVEL_FILE_BUFFER   = $0C00     ; ProDOS 1K file buffer (free: between lo-res page 2 and the active level)
-ERR_EOF             = $4C       ; ProDOS end of file error (file too short)
-
-.proc   loadLevels
-
-    jsr     MLI
-    .byte   CMD_OPEN
-    .word   openParams
-    bcs     error
-
-    lda     openParams+5        ; reference number
-    sta     readParams+1
-    sta     closeParams+1
-
-    lda     #>AUX_LEVELS
-    sta     auxPage
-    lda     #LEVEL_COUNT
-    sta     levelsLeft
-
-levelLoop:
-    jsr     MLI
-    .byte   CMD_READ
-    .word   readParams
-    bcs     error
-    lda     readParams+6        ; whole level read?
-    cmp     #<LEVEL_SIZE
-    bne     short
-    lda     readParams+7
-    cmp     #>LEVEL_SIZE
-    bne     short
-
-    ; Copy it to aux: writes go to aux (RAMWRTON), reads and code fetches
-    ; stay in main
-    lda     #>levelData
-    sta     mapPtr1
-    lda     auxPage
-    sta     screenPtr1
-    ldy     #0
-    sty     mapPtr0
-    sty     screenPtr0
-    ldx     #LEVEL_PAGES
-    sta     CLR80COL            ; 80STORE off: RAMWRT covers all of $0200-$BFFF
-    sta     RAMWRTON
-copyLoop:
-    lda     (mapPtr0),y
-    sta     (screenPtr0),y
-    iny
-    bne     copyLoop
-    inc     mapPtr1             ; next page
-    inc     screenPtr1
-    dex
-    bne     copyLoop
-    sta     RAMWRTOFF
-    lda     screenPtr1          ; the next level follows
-    sta     auxPage
-
-    dec     levelsLeft
-    bne     levelLoop
-
-    jsr     MLI
-    .byte   CMD_CLOSE
-    .word   closeParams
-    bcs     error
-    rts
-
-short:
-    lda     #ERR_EOF
-error:
-    pha                         ; A = ProDOS error code
-    jsr     textScreen
-    jsr     inlinePrint
-    .byte   "CAN'T LOAD DATA/LEVELS (ERROR $",0
-    pla
-    jsr     PRBYTE
-    jsr     inlinePrint
-    .byte   ")",13,13,0
-    jmp     pressKeyToExit
-
-openParams:
-    .byte   3                   ; 3 parameters
-    .word   fileName            ; pathname (relative to the prefix)
-    .word   LEVEL_FILE_BUFFER   ; ProDOS buffer
-    .byte   0                   ; reference number (returned)
-
-readParams:
-    .byte   4                   ; 4 parameters
-    .byte   0                   ; reference number
-    .word   levelData           ; read into the active level
-    .word   LEVEL_SIZE          ; request count
-    .word   0                   ; transfer count (returned)
-
-closeParams:
-    .byte   1                   ; 1 parameter
-    .byte   0                   ; reference number
-
-fileName:
-    .byte   fileNameEnd - fileName - 1
-    .byte   "DATA/LEVELS"
-fileNameEnd:
-
-auxPage:        .byte   0       ; aux page of the next level
-levelsLeft:     .byte   0       ; levels still to read
 
 .endproc
 
@@ -5284,6 +5152,14 @@ jumpVelEnd:
 .assert jumpVelEnd - jumpVelHi = JUMP_LEN, error, "jumpVelHi length != JUMP_LEN"
 
 
+;-----------------------------------------------------------------------------
+; Packed levels (levelsPacked.asm from packLevels.py: levelPackLo/Hi and the
+; RLE streams copyLevel unpacks)
+;-----------------------------------------------------------------------------
+
+.include "levelsPacked.asm"
+
+
 ; Level tables (not aligned: kept before the aligned lookup tables, in
 ; what would otherwise be padding)
 
@@ -5380,9 +5256,8 @@ linePage:
 ; ACTIVE segment (start2000.cfg: a memory area with no file), so its
 ; labels get their addresses there but its bytes aren't written, and the
 ; labels follow any header change. Garbage until gameStart's startLevel
-; copies level 0 over it (loadLevels also uses it as its read buffer).
-; The stored levels are in DATA/LEVELS (levels.asm), loaded into aux
-; memory at AUX_LEVELS.
+; unpacks level 0 into it. The stored levels are the RLE streams in
+; levelsPacked.asm (packLevels.py, from levels.asm).
 ACTIVE_LEVEL    = $1000
 
 codeOrg = *                     ; .org isn't per segment: restored below
@@ -5392,6 +5267,7 @@ codeOrg = *                     ; .org isn't per segment: restored below
 .include "level0.asm"
 .popseg
 .org    codeOrg
+.assert codeOrg <= $BF00, error, "the binary (code + packed levels) runs into ProDOS at $BF00"
 
 .assert levelData = ACTIVE_LEVEL, error, "active level not at ACTIVE_LEVEL"
 .assert levelDataEnd - levelData = LEVEL_SIZE, error, "level size doesn't match LEVEL_SIZE"

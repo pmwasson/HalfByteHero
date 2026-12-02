@@ -1,12 +1,12 @@
 ;-----------------------------------------------------------------------------
 ; Paul Wasson - 2026
 ;-----------------------------------------------------------------------------
-; Level data file (DATA/LEVELS on the disk)
+; Raw level data (build\levels.bin, not on the disk)
 ;
 ; Every level, back to back in level number order (LEVEL_* in
-; levelDefs.asm), LEVEL_SIZE bytes each. game.asm's loadLevels reads the
-; file into aux memory at AUX_LEVELS at boot; startLevel copies one level
-; to the active level in main memory.
+; levelDefs.asm), LEVEL_SIZE bytes each. packLevels.py packs each one
+; (RLE) into levelsPacked.asm, which game.asm includes; startLevel's
+; copyLevel unpacks one into the active level.
 ;
 ; Add a level: its PNG and a line in build.bat (generates build\name.asm),
 ; a .proc below, a LEVEL_* entry in levelDefs.asm (same position) and a

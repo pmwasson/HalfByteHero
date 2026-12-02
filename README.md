@@ -69,8 +69,7 @@ or to the last checkpoint you touched.
 
 ## System requirements
 
-- **Apple IIe** (128K), **Apple IIc** or **Apple IIgs**: the levels are
-  kept in auxiliary memory, so 128K is required
+- **Apple IIe**, **Apple IIc** or **Apple IIgs** (64K or more)
 - One 5.25" floppy drive, or any ProDOS-compatible storage
 - Joystick optional
 - The Apple II and II+ are **not supported**: they have no way for the

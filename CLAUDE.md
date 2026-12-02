@@ -28,9 +28,13 @@ planned, so the player must not follow the friend out.
   `disk\hbh.dsk` and launches AppleWin.
 - To just check that it assembles, from `build\`:
   `cmd /c "cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\game.asm apple2.lib -o hbh.apple2 -C ..\src\start2000.cfg"`
-  and the levels file the same way with `levels.asm`, `-o levels.apple2`
-  and `-C ..\src\levels.cfg`.
-- The disk gets `HBH.SYSTEM` and `DATA/LEVELS` (BIN) via `ac-windows -as`.
+  It includes `build\levelsPacked.asm`, so after a level change first
+  rebuild that: `cl65 -I ..\src --asm-include-dir ..\build -t apple2
+  ..\src\levels.asm -o levels.bin -C ..\src\levels.cfg`, then
+  `python3 ..\scripts\packLevels.py levels.bin > levelsPacked.asm`
+  (through `cmd /c`).
+- Single system file: the disk gets only `HBH.SYSTEM` (and BASIC.SYSTEM).
+  The empty `DATA` directory comes from `template_prodos.dsk`.
 - Run conversions through `cmd /c` with `>`: PowerShell's `>` writes a BOM
   that breaks ca65.
 - cl65's `-I` is for C only; assembler includes need `--asm-include-dir`.
@@ -85,16 +89,13 @@ planned, so the player must not follow the friend out.
   so levels can start in mid-air.
 - **Vsync:** IIe, IIc and IIgs (detected in `initMachine`). The II+ is
   deliberately not supported.
-- **128K IIe or newer required** (levels live in aux memory). `main`:
-  `checkMachine` (ProDOS `MACHID` bit 7 = 0 → II/II+: "…REQUIRES AN
-  APPLE IIE OR NEWER."; bits 5–4 ≠ %11 → "…NEEDS A 128K APPLE IIE, IIC
-  OR IIGS."; each then "PRESS ANY KEY TO EXIT" and `quit`; error
-  messages uppercase so a II/II+ can show them. On success it clears the
-  text screen and prints "Loading Half Byte Hero levels..." (lowercase
-  OK on a IIe+)), `initMachine`, `disconnectRam` (removes `/RAM`, slot 3
-  drive 2, from `DEVLST` and points its driver at `NODEV`, ProDOS 8 Tech
-  Ref 5.2.2.3; not reconnected on quit), `loadLevels`, `detectJoystick`,
-  `gameStart`. Startup messages use `inlinePrint` (`inline_print.asm`).
+- **64K IIe or newer.** `main`: `checkMachine` (ProDOS `MACHID` bit 7 =
+  0 → II/II+: "HALF BYTE HERO REQUIRES AN APPLE IIE OR NEWER." in
+  uppercase, then "PRESS ANY KEY TO EXIT" (`pressKeyToExit`) and `quit`;
+  printed with `inlinePrint` from `inline_print.asm`), `initMachine`,
+  `detectJoystick`, `gameStart`. (Commit a7351ab had the levels in aux
+  memory loaded from `DATA/LEVELS`, 128K only; replaced by packing them
+  into the binary.)
 - **Input:** joystick X read with "paddle taps" inside `drawScreen`.
   `detectJoystick` (PREAD = 255 → none) decides whether paddle input is used.
   Keyboard: arrows move (held while any key is down), Return = respawn,
@@ -250,8 +251,8 @@ planned, so the player must not follow the friend out.
   one being handled). Medium blue ($6) = a solid ghost in this level
   (author's art: the doors match the solid ledge); it's only in the door
   rectangle, and the rectangles don't overlap, so sharing it is safe.
-  `GHOST_LEDGE`: upper switch (19,19), the 3 pink (shadow) platforms
-  (row 11, columns 18–60) → medium blue (solid). `GHOST_DOORS`: lower
+  `GHOST_LEDGE`: upper switch (22,20), the 3 pink (shadow) platforms
+  (row 11, columns 20–60) → medium blue (solid). `GHOST_DOORS`: lower
   switch (71,38), the 6 medium blue doors (columns 15–59, rows 32–40) →
   pink (open). Pink
   is the only possible "open" color: swapping to the background couldn't
@@ -293,21 +294,32 @@ planned, so the player must not follow the friend out.
   ca65's `.org` isn't per segment, so the code saves `codeOrg = *` and
   restores `.org codeOrg` after the include. Garbage until `gameStart` →
   `startLevel(0)` copies level 0 in.
-- **Stored levels** are in `DATA/LEVELS` (BIN, `src/levels.asm` →
-  `build\levels.apple2`, `src/levels.cfg`): each level inside its
-  `.proc levelNData`, back to back in level order, `LEVEL_SIZE` = `$D00`
-  each (a `Level` macro line per level asserts size and position).
-  `src/levelDefs.asm` (included by both) has `OBJ_*`, `LEVEL_SIZE/PAGES`,
-  the `LEVEL_*` enum + `LEVEL_COUNT`, and `AUX_LEVELS` = `$0800`.
-  `loadLevels` at boot: OPEN `DATA/LEVELS` (relative to the prefix, file
-  buffer `LEVEL_FILE_BUFFER` = `$0C00`), READ each level into `$1000`,
-  copy it to aux with a `RAMWRTON` page loop (`CLR80COL` first); an MLI
-  error (or a short read = `$4C`) prints "CAN'T LOAD DATA/LEVELS (ERROR
-  $xx)" and quits on a key. `startLevel(A)` → `copyLevel` (ROM `AUXMOVE`
-  aux → main from `auxLevelPage`, ~35 cycles/byte, ~7 frames: code in
-  main can't run with `RAMRDON`; a faster stack-page copy loop was
-  offered if the pause is noticeable) → reset queue/timers, pick handler
-  → `initObjects` → player start → `playerInit` → post
+- **Stored levels** are RLE packed inside the binary. `src/levels.asm`
+  (each level inside its `.proc levelNData`, back to back in level
+  order, `LEVEL_SIZE` = `$D00` each; a `Level` macro line per level
+  asserts size and position) links with `src/levels.cfg` into the raw
+  `build\levels.bin`; `scripts/packLevels.py` packs each level into
+  `build\levelsPacked.asm` (`levelPackLo/Hi` + `levelPackN:` streams, an
+  assert on `LEVEL_COUNT`; it unpacks every stream again to check, and
+  prints each level's packed size and the total on stderr), which
+  game.asm includes before the level tables. `src/levelDefs.asm`
+  (included by levels.asm and game.asm) has `OBJ_*`, `LEVEL_SIZE/PAGES`
+  and the `LEVEL_*` enum + `LEVEL_COUNT`.
+- **RLE format:** per level, tokens with a control byte C: `$00–$7F` =
+  literal, the next C+1 bytes; `$80–$FF` = run, the next byte repeated
+  (C & `$7F`) + 2 times (2–129). No end marker: a stream unpacks to
+  exactly `LEVEL_SIZE` bytes. Encoder (greedy): runs ≥3 always, a run of
+  2 only when no literal is in progress. Row-major RLE (the background's
+  layout) packs the 9 current levels from 29,952 to 8,317 bytes (924
+  average, purple_1 the biggest at 1,208, yellow_1 the smallest at 626);
+  column-major was much worse. Busy art (vertical edges, speckles) packs
+  worse; the author said changing art for packing is a last resort.
+- `startLevel(A)` → `copyLevel` (unpacks the stream into `$1000` until
+  `levelDataEnd`, using `mapPtr` source / `screenPtr` destination;
+  ~18 cycles/literal byte, ~13/run byte; 57–68K cycles = 3.3–4 frames
+  per level, checked by running the assembled code in a small 6502
+  emulator against levels.bin) → reset queue/timers, pick handler →
+  `initObjects` → player start → `playerInit` → post
   `EVT_LEVEL_START`.
 - Order (= ids 0–8): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
@@ -318,8 +330,9 @@ planned, so the player must not follow the friend out.
   The boss level's dark green spike color is intentional.
 - **Color conventions** (author's, all worlds except yellow): moving
   platforms light blue, checkpoints yellow, crumbling ledges orange,
-  switches aqua, drips = the spike color (poison). Each world has its own
-  spike color: blue red, purple pink, green dark green. Background black
+  switches aqua, drips = the spike color (poison). Spike colors: blue and
+  purple magenta ($1; the author didn't like pink in purple, so the two
+  worlds share it), green dark green. Background black
   with dark blue / brown / purple walls. Ghost (shadow) pink / solid
   medium blue in level_blue_2.
 - **Add a level:** PNG in `images\`, a line in `build.bat` with a new
@@ -327,11 +340,12 @@ planned, so the player must not follow the friend out.
   `Level` line; a `LEVEL_*` entry at the same position in the
   `levelDefs.asm` enum; a `levelNext` entry and a `levelHandlerLo/Hi`
   entry for its id in `game.asm`.
-- **Memory:** the binary loads at `$2000`, 8042 bytes incl. the `$3A`
-  byte header, code + data ending at `$3F2F` (lots free below `$BF00`).
-  Aux `$0800`–`$BFFF` holds 14 levels (9 used; asserted in
-  `levelDefs.asm`). More: RLE compress (~800 bytes/level estimated) or
-  the aux language card.
+- **Memory:** the binary loads at `$2000`, 16234 bytes incl. the `$3A`
+  byte header (16,176 on disk), code + packed levels ending at `$5F2F`
+  (asserted below `$BF00`): ~7.8K code/data + 8.3K levels. Code and
+  levels share the ~24K left below `$BF00` (~26 more average levels; each
+  1K of code costs about one level). If it runs out: aux memory (as in
+  commit a7351ab) or LZ packing.
 
 ## Level PNG format (scripts/imageConvert.py --level)
 

@@ -20,7 +20,7 @@ LEVEL_SIZE          = $D00
 LEVEL_PAGES         = LEVEL_SIZE / 256
 
 ; Level numbers (startLevel, levelNext, warpLevel): the order of the
-; levels in levels.asm (asserted there), so the order in DATA/LEVELS
+; levels in levels.asm (asserted there) and of the packed streams
 .enum
     LEVEL_TITLE                 ; 0 level0 (title page)
     LEVEL_WARP                  ; 1 pick a world
@@ -33,8 +33,3 @@ LEVEL_PAGES         = LEVEL_SIZE / 256
     LEVEL_BLUE_2                ; 8
     LEVEL_COUNT
 .endenum
-
-; Stored levels live in aux memory, back to back from AUX_LEVELS
-; (loadLevels copies them there from DATA/LEVELS at boot)
-AUX_LEVELS          = $0800
-.assert AUX_LEVELS + LEVEL_COUNT * LEVEL_SIZE <= $C000, error, "levels don't fit in aux memory"

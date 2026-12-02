@@ -25,12 +25,13 @@ python3 ..\scripts\imageConvert.py --rect 73 20 26 28 --label titleHole3 ..\imag
 ::   Assemble twice: 1 to generate listing, 2 to generate object
 ::---------------------------------------------------------------------------
 
+:: Levels: raw data (levels.bin), packed (RLE) into levelsPacked.asm for game.asm
+cl65 -I ..\src --asm-include-dir ..\build -t apple2 ..\src\levels.asm -o levels.bin -C ..\src\levels.cfg || exit
+python3 ..\scripts\packLevels.py levels.bin >  ..\build\levelsPacked.asm  || exit
+
 :: Half Byte Hero
 ca65 -I ..\src -I ..\build -t apple2 ..\src\game.asm -l game.dis -o ..\build\game.o || exit
 cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\game.asm apple2.lib  -o hbh.apple2 -C ..\src\start2000.cfg || exit
-
-:: Levels (DATA/LEVELS: loaded into aux memory at startup)
-cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\levels.asm apple2.lib  -o levels.apple2 -C ..\src\levels.cfg || exit
 
 ::---------------------------------------------------------------------------
 :: Build disk
@@ -40,7 +41,6 @@ cl65 -I ..\src --asm-include-dir ..\build -t apple2 -u __EXEHDR__ ..\src\levels.
 copy ..\disk\template_prodos.dsk hbh.dsk  || exit
 
 ac-windows -as hbh.dsk hbh.system sys < hbh.apple2    || exit
-ac-windows -as hbh.dsk data/levels bin < levels.apple2    || exit
 
 
 :: Throw on basic
