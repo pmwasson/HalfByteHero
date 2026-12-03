@@ -1366,7 +1366,7 @@ SWITCH_BELOW        = 1         ; head bump from below
 SWITCH_SIDE         = 2         ; walked or jumped into its side
 
 EVENT_QUEUE_SIZE    = 8         ; power of 2, holds EVENT_QUEUE_SIZE-1 events
-TIMER_COUNT         = 4         ; level timers (startTimer)
+TIMER_COUNT         = 5         ; level timers (startTimer): 0 tunes, 1..4 ghosts
 TUNE_TIMER          = 0         ; timer used by playTune
 TUNE_GAP            = 4         ; silent ticks between tune notes
 ACTOR_COUNT         = 8         ; overlay pixels (drawActors)
@@ -3300,8 +3300,10 @@ done:
 ; postEvent
 ;
 ; Add event A with parameters X, Y to the queue. If the queue is full
-; (EVENT_QUEUE_SIZE-1 events waiting) the event is dropped (counted in
-; droppedEvents in the debug build). Clobbers A, X, preserves Y
+; (EVENT_QUEUE_SIZE-1 events waiting) the event is dropped; the debug
+; build BRKs instead, with A, X, Y = the dropped event (a full queue
+; almost always means a handler is looping or posting too much).
+; Clobbers A, X, preserves Y
 ;-----------------------------------------------------------------------------
 
 .proc   postEvent
@@ -3322,10 +3324,10 @@ done:
     rts
 full:
 .if ::DEBUG
-    inc     droppedEvents
-    bne     :+
-    dec     droppedEvents       ; stop at 255
-:
+    ldx     eventHead           ; A, X, Y = the event that didn't fit
+    lda     eventId,x
+    ldx     eventTempX
+    brk
 .endif
     rts
 
@@ -4693,21 +4695,24 @@ done:
 ;
 ; The ghost* tables have a row per ghost for every level that uses them
 ; (ghostLevel = its levelId). A level's rows must be next to each other,
-; at most GHOST_MAX of them (one timer each). EVT_LEVEL_START finds them
+; at most GHOST_MAX of them (one timer each; the debug build checks both
+; and BRKs at EVT_LEVEL_START). EVT_LEVEL_START finds them
 ; (ghostFirst, ghostLevelCount); the level's ghost k (row ghostFirst + k)
 ; uses timer GHOST_TIMER + k.
 ;   blue_2 ledge   upper switch: the 3 pink (shadow) platforms turn
 ;                  medium blue (solid)
 ;   blue_2 doors   lower switch: the 6 medium blue doors turn pink (open)
-;   blue_3 bridge  switch on the pillar: the 4 pink bridge platforms turn
-;                  medium blue (solid) for 10 s
-;   blue_3 doors   switch in the wall at the far end of the bridge: the
-;                  trapdoor before the bridge and the 4 sluice doors open,
-;                  so the bridge must still be solid on the way back
+;   blue_3: pink ledges turn medium blue (solid),
+;   medium blue doors turn pink (open):
+;     top        top left switch: the top middle ledge (row 12)
+;     middle     top right switch: the horizontal door (row 18) opens
+;     bottom     lower middle switch: the 2 bottom ledges (row 37)
+;     door       lower left switch: the medium blue door (column 73,
+;                rows 32..42) turns pink (open)
 ; A door closing on the player pushes them right (ghostPushOut), so the
-; column right of every door must be open. Solid ghosts are medium blue in
-; every level; that's safe because a level's rectangles don't overlap:
-; each swap only sees its own pixels.
+; column right of every door must be open. A level's rectangles don't
+; overlap, so each swap only sees its own pixels; the solid color must be
+; unused elsewhere in the rectangle.
 ;-----------------------------------------------------------------------------
 
 GHOST_TIMER         = 1         ; a level's ghost k uses timer GHOST_TIMER + k (0 = tune)
@@ -4718,18 +4723,18 @@ GHOST_QUICK_TICKS   = 20        ;   of 20 ticks (2 extra clinks in it)
 .assert GHOST_QUICK_STEPS * GHOST_QUICK_TICKS = GHOST_STEP_TICKS, error, "quick steps must fill the last second"
 
 ;                       blue_2          blue_3
-;                       ledge   doors   bridge  doors
-ghostLevel:     .byte   8,      8,      9,      9       ; levelId (build.bat --id)
-ghostSwitchX:   .byte   22,     71,     49,     94      ; objX of the switch that starts it
-ghostSeconds:   .byte   8,      8,      10,     8       ; time swapped (2..)
-ghostFrom:      .byte   $B,     $6,     $B,     $6      ; color while armed: pink / medium blue
-ghostTo:        .byte   $6,     $B,     $6,     $B      ; color while running: medium blue
-                                                        ;   (solid) / pink (open)
-ghostRectX:     .byte   20,     15,     62,     33      ; blue_2 ledge: columns 20..60, row 11
-ghostRectY:     .byte   11,     32,     37,     37      ; blue_2 doors: columns 15..59, rows 32..40
-ghostRectW:     .byte   41,     45,     32,     28      ; blue_3 bridge: columns 62..93, row 37
-ghostRectH:     .byte   1,      9,      1,      9       ; blue_3 doors: columns 33..60, rows 37..45
-                                                        ;   (trapdoor 59..60 row 37, doors rows 42..45)
+;                       ledge   doors   top     middle  bottom  door
+ghostLevel:     .byte   8,      8,      9,      9,      9,      9       ; levelId (build.bat --id)
+ghostSwitchX:   .byte   22,     71,     13,     116,    52,     32      ; objX of the switch that starts it
+ghostSeconds:   .byte   8,      8,      8,      8,      8,      8       ; time swapped (2..)
+ghostFrom:      .byte   $B,     $6,     $B,     $6,     $B,     $6      ; color while armed
+ghostTo:        .byte   $6,     $B,     $6,     $B,     $6,     $B      ; color while running
+;   pink $B = open (the shadow color), medium blue $6 = solid (a solid
+;   ledge, or a closed door)
+ghostRectX:     .byte   20,     15,     62,     62,     38,     73      ; blue_2 ledge: columns 20..60, row 11
+ghostRectY:     .byte   11,     32,     12,     18,     37,     32      ; blue_2 doors: columns 15..59, rows 32..40
+ghostRectW:     .byte   41,     45,     7,      7,      33,     1       ; blue_3: ledges 62..68 rows 12, 18;
+ghostRectH:     .byte   1,      9,      1,      1,      1,      11      ;   38..70 row 37; door column 73, rows 32..42
 GHOST_COUNT = * - ghostRectH
 .assert ghostRectH - ghostRectW = GHOST_COUNT, error, "ghost tables differ in length"
 .assert ghostRectX - ghostTo = GHOST_COUNT, error, "ghost tables differ in length"
@@ -4763,11 +4768,31 @@ countRows:                      ; ...and count its rows
     inc     ghostLevelCount
     iny
     cpy     #GHOST_COUNT
-    bcs     :+                  ; last row
+    bcs     counted             ; last row
     cmp     ghostLevel,y
     beq     countRows
-:
+counted:
+.if ::DEBUG
+    ; Check the tables: BRK if this level has more than GHOST_MAX rows
+    ; (Y = the row after them) or more rows after another level's (split
+    ; rows, Y = the stray row). Either would be ignored silently
+    ldx     ghostLevelCount
+    cpx     #GHOST_MAX+1
+    bcs     badTables           ; too many: more than its timers
+split:
+    cpy     #GHOST_COUNT
+    bcs     tablesOk
+    cmp     ghostLevel,y
+    beq     badTables           ; the level's rows aren't together
+    iny
+    bne     split
+badTables:
+    brk
+tablesOk:
+    jmp     ghostCheckRows      ; tail call: each row matches the art
+.else
     rts
+.endif
 
 notStart:
     cmp     #EVT_SWITCH
@@ -4834,6 +4859,88 @@ done:
     rts
 
 .endproc
+
+.if ::DEBUG
+;-----------------------------------------------------------------------------
+; ghostCheckRows (debug build, from ghostEvents' EVT_LEVEL_START)
+;
+; Check each of the level's ghost rows against the level's art, which
+; is easy to change without updating the row (a moved switch or ghost
+; just silently does nothing). BRK with Y = the row and:
+;   A = 1   no switch object has objX = ghostSwitchX
+;   A = 2   no ghostFrom pixel in the row's rectangle
+;-----------------------------------------------------------------------------
+
+.proc   ghostCheckRows
+
+    lda     ghostLevelCount
+    beq     done                ; no ghosts in this level
+    sta     ghostCheckLeft
+    lda     ghostFirst
+    sta     ghostCheckRow
+rowLoop:
+    ldy     ghostCheckRow
+
+    ldx     #0                  ; its switch?
+findSwitch:
+    cpx     objCount
+    bcs     noSwitch
+    lda     objType,x
+    cmp     #OBJ_SWITCH
+    bne     nextObject
+    lda     objX,x
+    cmp     ghostSwitchX,y
+    beq     haveSwitch
+nextObject:
+    inx
+    bne     findSwitch
+noSwitch:
+    lda     #1                  ; A = 1: switch missing (Y = row)
+    brk
+
+haveSwitch:                     ; a pixel to swap in its rectangle?
+    lda     ghostRectY,y
+    sta     ghostCheckY
+    lda     ghostRectH,y
+    sta     ghostCheckH
+pixelRow:
+    ldy     ghostCheckRow
+    lda     ghostRectX,y
+    sta     ghostCheckX
+    lda     ghostRectW,y
+    sta     ghostCheckW
+pixel:
+    ldx     ghostCheckX
+    ldy     ghostCheckY
+    jsr     isSolid             ; A = its color
+    ldy     ghostCheckRow
+    cmp     ghostFrom,y
+    beq     rowOk
+    inc     ghostCheckX
+    dec     ghostCheckW
+    bne     pixel
+    inc     ghostCheckY
+    dec     ghostCheckH
+    bne     pixelRow
+    lda     #2                  ; A = 2: nothing to swap (Y = row)
+    brk
+
+rowOk:
+    inc     ghostCheckRow
+    dec     ghostCheckLeft
+    bne     rowLoop
+done:
+    rts
+
+.endproc
+
+ghostCheckRow:  .byte   0       ; ghostCheckRows: row being checked
+ghostCheckLeft: .byte   0       ;   rows left
+ghostCheckX:    .byte   0       ;   pixel being read
+ghostCheckY:    .byte   0
+ghostCheckW:    .byte   0       ;   columns left in the pixel row
+ghostCheckH:    .byte   0       ;   pixel rows left
+.endif
 
 ; Swap color A to color X in ghost ghostIndex's rectangle with a clunk
 ; (pushing the player out if it closed on them), then, if steps are left,
@@ -5082,7 +5189,6 @@ eventTempX:     .byte   0
 eventHandler:   .word   defaultEventHandler ; active level's handler (startLevel)
 .assert <eventHandler <> $FF, error, "eventHandler must not end a page (JMP indirect bug)"
 .if DEBUG
-droppedEvents:  .byte   0       ; events lost to a full queue (stops at 255)
 .endif
 
 timerLo:        .res    TIMER_COUNT ; ticks left, 0 = stopped (startTimer)
