@@ -79,18 +79,12 @@ DEBUG               = 1
 
 loop:
     ; Draw page 1 (page 2 is showing)
-    jsr     readInput
-    jsr     moveObjects
-    jsr     playerUpdate
-    jsr     checkObjects
-    jsr     checkRegions
-    jsr     updateTimers
-    jsr     processEvents
-    jsr     updateScrollOffset
+    jsr     gameTick
     jsr     drawScreen1
     jsr     drawBulletWarnings
     jsr     drawActors
     jsr     drawPlayer
+    jsr     drawDeathSpot
 .if ::DEBUG
     jsr     drawSpillFlash
 .endif
@@ -100,18 +94,12 @@ loop:
     sta     screenPage
 
     ; Draw page 2 (page 1 is showing)
-    jsr     readInput
-    jsr     moveObjects
-    jsr     playerUpdate
-    jsr     checkObjects
-    jsr     checkRegions
-    jsr     updateTimers
-    jsr     processEvents
-    jsr     updateScrollOffset
+    jsr     gameTick
     jsr     drawScreen2
     jsr     drawBulletWarnings
     jsr     drawActors
     jsr     drawPlayer
+    jsr     drawDeathSpot
 .if ::DEBUG
     jsr     drawSpillFlash
 .endif
@@ -121,6 +109,68 @@ loop:
     sta     screenPage
 
     jmp     loop
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; gameTick
+;
+; One tick of game state, before drawing. Returns Y = scrollOffset for
+; drawScreen1/2.
+;
+; After a death (deathTicks set by the default EVT_PLAYER_DEATH handler)
+; the game freezes for DEATH_TICKS ticks (1/3 s), drawing the frozen level
+; with the player blinking where they died (drawDeathSpot), then
+; respawnPlayer and play goes on. Nothing moves meanwhile (objects, timers, events, camera),
+; so a death doesn't use up a ghost's time; readInput still runs so Esc
+; quits (Return is ignored: the player is already dead)
+;-----------------------------------------------------------------------------
+
+DEATH_TICKS         = 20        ; freeze after a death (1/3 s)
+DEATH_BLINK         = 4         ; bit of deathTicks: player pixel shown
+
+.proc   gameTick
+
+    lda     deathTicks
+    beq     play
+    dec     deathTicks
+    beq     respawn
+    jsr     readInput           ; frozen
+    ldy     scrollOffset
+    rts
+respawn:
+    jsr     respawnPlayer
+play:
+    jsr     readInput
+    jsr     moveObjects
+    jsr     playerUpdate
+    jsr     checkObjects
+    jsr     checkRegions
+    jsr     updateTimers
+    jsr     processEvents
+    jmp     updateScrollOffset  ; tail call: Y = scrollOffset
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; drawDeathSpot
+;
+; While frozen after a death (deathTicks), blink a white pixel where the
+; player died (playerXHi / playerYHi are left there until respawnPlayer)
+;-----------------------------------------------------------------------------
+
+.proc   drawDeathSpot
+
+    lda     deathTicks
+    and     #DEATH_BLINK
+    beq     done
+    ldx     playerYHi
+    cpx     #PLAYFIELD_HEIGHT
+    bcs     done                ; (not on the playfield)
+    lda     playerXHi
+    jmp     plotWhite           ; tail call
+done:
+    rts
 
 .endproc
 
@@ -450,6 +500,7 @@ SND_HOP             = 12
 SND_BUBBLE          = 13
 SND_CLUNK           = 14
 SND_CLINK           = 15
+SND_CLICK           = 16
 SND_NOTE           = $FF       ; soundId while a playNote note plays (no table row)
 
 ;-----------------------------------------------------------------------------
@@ -1284,10 +1335,11 @@ EVT_LEVEL_END       = 1         ; default: start the next level
 EVT_FALL_OFF        = 2         ; X = player column. Fell off the bottom
                                 ; (player inactive). Default: EVT_LEVEL_END
 EVT_PLAYER_DEATH    = 3         ; X = DEATH_* (player inactive). Default:
-                                ; death sound (not for DEATH_KEY), respawn
+                                ; death sound, freeze, respawn
+                                ; (DEATH_KEY: quietly, at once)
 EVT_CHECKPOINT      = 4         ; X = object. Respawn point already moved
                                 ; and the checkpoint erased. Default: sound
-EVT_SWITCH          = 5         ; X = object, Y = SWITCH_*. Default: nothing
+EVT_SWITCH          = 5         ; X = object, Y = SWITCH_*. Default: pressSwitch
 EVT_TIMER           = 6         ; X = timer that reached 0 (see startTimer)
 EVT_SOUND_END       = 7         ; X = SND_* that finished playing
 EVT_TUNE_END        = 8         ; X = TUNE_* that finished (see playTune)
@@ -1824,11 +1876,13 @@ bump:                           ; stay in this row at its top edge
 ;       objX, objY      top left
 ;       objWidth        3 (horizontal) or 1 (vertical)
 ;       objMax          height: 1 (horizontal) or 3 (vertical)
-;       objColor        color
+;       objColor        color (restored after a flash)
 ;       objMin          0, or 1 while pressed (see checkSwitch)
+;       objDir          flash timer: ticks left white (pressSwitch)
 ;       Standing on it or bumping into it (head or side) posts
 ;       EVT_SWITCH; the level's event handler decides what it does
-;       (e.g. swapColorRect)
+;       (e.g. swapColorRect). A press that counts calls pressSwitch
+;       (flash + click; the default handler does it for every press)
 ;
 ; Objects are drawn into the background buffer, so isSolid and drawScreen
 ; see them with no extra work. Platforms are 1 pixel high strips. They move 1
@@ -2627,6 +2681,13 @@ done:
 
 .proc   checkSwitch
 
+    lda     objDir,x            ; flashing?
+    beq     :+
+    dec     objDir,x
+    bne     :+
+    lda     objColor,x          ; flash over: its own color again
+    jsr     paintSwitch         ; (preserves X)
+:
     bit     playerActive
     bpl     done                ; dead / fell off
 
@@ -2693,6 +2754,57 @@ press:
     lda     #EVT_SWITCH
     jmp     postEvent           ; tail call (X = object)
 
+.endproc
+
+;-----------------------------------------------------------------------------
+; pressSwitch
+;
+; Feedback for a switch press that counts (X = the switch object): the
+; switch turns white for SWITCH_FLASH ticks (in the background: white is
+; solid like the switch, and presses go by position, not color; the
+; countdown is in checkSwitch, which repaints objColor) and SND_CLICK
+; plays. defaultEventHandler calls it for every EVT_SWITCH; a level
+; handler calls it for the presses it acts on (not ones it ignores, e.g.
+; a ghost that is still running), before its own sound (which replaces
+; the click)
+;
+; paintSwitch: paint switch X's pixels color A. Preserves X
+;-----------------------------------------------------------------------------
+
+SWITCH_FLASH        = 8         ; ticks a pressed switch shows white
+
+.proc   pressSwitch
+    lda     #SWITCH_FLASH
+    sta     objDir,x
+    lda     #COLOR_PLAYER       ; white
+    jsr     paintSwitch
+    lda     #SND_CLICK
+    jmp     playSound           ; tail call
+.endproc
+
+.proc   paintSwitch
+    sta     switchPaint
+    stx     switchIndex
+    lda     objMax,x            ; height
+    sta     switchRows
+    ldy     objY,x
+row:
+    ldx     switchIndex
+    lda     objWidth,x
+    sta     switchCols
+    lda     objX,x
+    tax
+col:
+    lda     switchPaint
+    jsr     setPixel            ; (preserves X, Y)
+    inx
+    dec     switchCols
+    bne     col
+    iny
+    dec     switchRows
+    bne     row
+    ldx     switchIndex
+    rts
 .endproc
 
 ;-----------------------------------------------------------------------------
@@ -2963,6 +3075,7 @@ timers:
     dex
     bpl     timers
     sta     tunePlaying         ; (A = 0) the tune timer is stopped too
+    sta     deathTicks          ; not frozen after a death
     sta     cameraMode          ; CAMERA_FOLLOW
     sta     friendCount         ; no friends
     sta     friendStopHops
@@ -3160,7 +3273,7 @@ done:
 ; respawnPlayer
 ;
 ; Back to the level start or the last checkpoint reached, active again.
-; The default for EVT_PLAYER_DEATH
+; What EVT_PLAYER_DEATH leads to by default (after gameTick's death freeze)
 ;-----------------------------------------------------------------------------
 
 .proc   respawnPlayer
@@ -3258,11 +3371,13 @@ callHandler:
 ; The default behavior for every event (A = event, X, Y = parameters):
 ;   EVT_FALL_OFF        post EVT_LEVEL_END (falling goes deeper)
 ;   EVT_LEVEL_END       start the next level (advanceLevel)
-;   EVT_PLAYER_DEATH    death sound (none for DEATH_KEY), respawnPlayer
+;   EVT_PLAYER_DEATH    death sound, freeze (deathTicks), then
+;                       respawnPlayer (DEATH_KEY: quietly, at once)
 ;   EVT_CHECKPOINT      checkpoint sound
+;   EVT_SWITCH          pressSwitch: the switch flashes white, a click
+;                       (otherwise it acts like plain background)
 ;   EVT_TIMER           TUNE_TIMER: next note of the tune (tuneTimer)
-;   anything else       nothing (EVT_SWITCH included: a switch acts like
-;                       plain background unless the level handles it)
+;   anything else       nothing
 ;-----------------------------------------------------------------------------
 
 .proc   defaultEventHandler
@@ -3279,9 +3394,11 @@ notLevelEnd:
     cmp     #EVT_PLAYER_DEATH
     bne     notDeath
     cpx     #DEATH_KEY
-    beq     respawn             ; Return pressed: quietly
+    beq     respawn             ; Return pressed: quietly, at once
+    lda     #DEATH_TICKS        ; freeze, then gameTick
+    sta     deathTicks          ;   respawns the player
     lda     #SND_DEATH
-    jsr     playSound
+    jmp     playSound           ; tail call
 respawn:
     jmp     respawnPlayer       ; tail call
 notDeath:
@@ -3290,6 +3407,10 @@ notDeath:
     lda     #SND_CHECKPOINT
     jmp     playSound           ; tail call
 notCheckpoint:
+    cmp     #EVT_SWITCH
+    bne     notSwitch
+    jmp     pressSwitch         ; tail call: flash + click
+notSwitch:
     cmp     #EVT_TIMER
     bne     done
     cpx     #TUNE_TIMER
@@ -4273,8 +4394,9 @@ cheer:
     lda     bossPhase
     cmp     #BOSS_PHASE_INTRO
     beq     :+
-    rts                         ; already pressed
+    rts                         ; already pressed (no flash)
 :
+    jsr     pressSwitch         ; flash (SND_SWITCH below replaces the click)
     lda     bossesDefeated      ; beaten: the warp's green hole fills in
     ora     #DEFEATED_GREEN
     sta     bossesDefeated
@@ -4559,91 +4681,140 @@ done:
 .endproc
 
 ;-----------------------------------------------------------------------------
-; blue2Events
+; ghostEvents
 ;
-; Event handler for level_blue_2: two timed color swaps ("ghosts"), each
-; started by its own switch and run on its own timer, so both can run at
-; once. Pressing a switch swaps ghostFrom to ghostTo in its rectangle
-; (with a clunk) for GHOST_SECONDS seconds, clinking each second, with 2
-; extra quick clinks in the last second (every GHOST_QUICK_TICKS), then
-; swaps back with a clunk. Presses during that are ignored; the switch
-; re-arms once it has swapped back.
-;   GHOST_LEDGE  upper switch: the 3 pink (shadow) platforms turn medium
-;                blue (solid)
-;   GHOST_DOORS  lower switch: the 6 medium blue doors turn pink (shadow:
-;                open). A door closing on the player pushes them right
-; Solid ghosts are medium blue in both. That's safe because the
-; rectangles don't overlap: each swap only sees its own pixels.
+; Event handler for the levels with "ghosts" (level_blue_2, level_blue_3):
+; timed color swaps, each started by its own switch and run on its own
+; timer, so a level's ghosts can run at once. Pressing a switch swaps
+; ghostFrom to ghostTo in its rectangle (with a clunk) for ghostSeconds
+; seconds, clinking each second, with 2 extra quick clinks in the last
+; second (every GHOST_QUICK_TICKS), then swaps back with a clunk. Presses
+; during that are ignored; the switch re-arms once it has swapped back.
+;
+; The ghost* tables have a row per ghost for every level that uses them
+; (ghostLevel = its levelId). A level's rows must be next to each other,
+; at most GHOST_MAX of them (one timer each). EVT_LEVEL_START finds them
+; (ghostFirst, ghostLevelCount); the level's ghost k (row ghostFirst + k)
+; uses timer GHOST_TIMER + k.
+;   blue_2 ledge   upper switch: the 3 pink (shadow) platforms turn
+;                  medium blue (solid)
+;   blue_2 doors   lower switch: the 6 medium blue doors turn pink (open)
+;   blue_3 bridge  switch on the pillar: the 4 pink bridge platforms turn
+;                  medium blue (solid) for 10 s
+;   blue_3 doors   switch in the wall at the far end of the bridge: the
+;                  trapdoor before the bridge and the 4 sluice doors open,
+;                  so the bridge must still be solid on the way back
+; A door closing on the player pushes them right (ghostPushOut), so the
+; column right of every door must be open. Solid ghosts are medium blue in
+; every level; that's safe because a level's rectangles don't overlap:
+; each swap only sees its own pixels.
 ;-----------------------------------------------------------------------------
 
-GHOST_TIMER         = 1         ; ghost i uses timer GHOST_TIMER + i (0 = tune)
-GHOST_SECONDS       = 8         ; time swapped
+GHOST_TIMER         = 1         ; a level's ghost k uses timer GHOST_TIMER + k (0 = tune)
+GHOST_MAX           = TIMER_COUNT - GHOST_TIMER ; ghosts per level
 GHOST_STEP_TICKS    = 60        ; 1 second per step...
 GHOST_QUICK_STEPS   = 3         ; ...but the last second is 3 quick steps
 GHOST_QUICK_TICKS   = 20        ;   of 20 ticks (2 extra clinks in it)
 .assert GHOST_QUICK_STEPS * GHOST_QUICK_TICKS = GHOST_STEP_TICKS, error, "quick steps must fill the last second"
-GHOST_STEPS         = GHOST_SECONDS - 1 + GHOST_QUICK_STEPS ; timer steps in all
 
-GHOST_LEDGE         = 0         ; ghost numbers (rows in the ghost* tables)
-GHOST_DOORS         = 1
-;                       ledge   doors
-ghostSwitchX:   .byte   22,     71      ; objX of the switch that starts it
-ghostFrom:      .byte   $B,     $6      ; color while armed: pink / medium blue
-ghostTo:        .byte   $6,     $B      ; color while running: medium blue
-                                        ;   (= the doors, only in the other
-                                        ;   rectangle) / pink (open)
-ghostRectX:     .byte   20,     15      ; ledge: the 3 platforms, columns
-ghostRectY:     .byte   11,     32      ;   20..60, row 11; doors: columns
-ghostRectW:     .byte   41,     45      ;   15..59, rows 32..40
-ghostRectH:     .byte   1,      9
+;                       blue_2          blue_3
+;                       ledge   doors   bridge  doors
+ghostLevel:     .byte   8,      8,      9,      9       ; levelId (build.bat --id)
+ghostSwitchX:   .byte   22,     71,     49,     94      ; objX of the switch that starts it
+ghostSeconds:   .byte   8,      8,      10,     8       ; time swapped (2..)
+ghostFrom:      .byte   $B,     $6,     $B,     $6      ; color while armed: pink / medium blue
+ghostTo:        .byte   $6,     $B,     $6,     $B      ; color while running: medium blue
+                                                        ;   (solid) / pink (open)
+ghostRectX:     .byte   20,     15,     62,     33      ; blue_2 ledge: columns 20..60, row 11
+ghostRectY:     .byte   11,     32,     37,     37      ; blue_2 doors: columns 15..59, rows 32..40
+ghostRectW:     .byte   41,     45,     32,     28      ; blue_3 bridge: columns 62..93, row 37
+ghostRectH:     .byte   1,      9,      1,      9       ; blue_3 doors: columns 33..60, rows 37..45
+                                                        ;   (trapdoor 59..60 row 37, doors rows 42..45)
 GHOST_COUNT = * - ghostRectH
 .assert ghostRectH - ghostRectW = GHOST_COUNT, error, "ghost tables differ in length"
 .assert ghostRectX - ghostTo = GHOST_COUNT, error, "ghost tables differ in length"
-.assert ghostFrom - ghostSwitchX = GHOST_COUNT, error, "ghost tables differ in length"
-.assert GHOST_TIMER + GHOST_COUNT <= TIMER_COUNT, error, "not enough timers for the ghosts"
+.assert ghostFrom - ghostSeconds = GHOST_COUNT, error, "ghost tables differ in length"
+.assert ghostSeconds - ghostSwitchX = GHOST_COUNT, error, "ghost tables differ in length"
+.assert ghostSwitchX - ghostLevel = GHOST_COUNT, error, "ghost tables differ in length"
 
-.proc   blue2Events
+.proc   ghostEvents
 
     cmp     #EVT_LEVEL_START
     bne     notStart
     lda     #0                  ; all armed (the level copy is fresh)
-    ldx     #GHOST_COUNT-1
+    sta     ghostLevelCount
+    ldy     #GHOST_COUNT-1
 :
-    sta     ghostStepsLeft,x
-    dex
+    sta     ghostStepsLeft,y
+    dey
     bpl     :-
+    txa                         ; X = levelId: find its first row...
+    ldy     #0
+findFirst:
+    cmp     ghostLevel,y
+    beq     first
+    iny
+    cpy     #GHOST_COUNT
+    bcc     findFirst
+    rts                         ; none: no ghosts in this level
+first:
+    sty     ghostFirst
+countRows:                      ; ...and count its rows
+    inc     ghostLevelCount
+    iny
+    cpy     #GHOST_COUNT
+    bcs     :+                  ; last row
+    cmp     ghostLevel,y
+    beq     countRows
+:
     rts
+
 notStart:
     cmp     #EVT_SWITCH
     bne     notSwitch
+    stx     ghostSwitchObj
     lda     objX,x              ; which switch?
-    ldy     #GHOST_COUNT-1
+    ldy     ghostFirst
+    ldx     ghostLevelCount
+    beq     plainSwitch         ; no ghosts in this level
 find:
     cmp     ghostSwitchX,y
     beq     found
-    dey
-    bpl     find
-    rts                         ; not a ghost switch
+    iny
+    dex
+    bne     find
+plainSwitch:                    ; not a ghost switch: the default
+    lda     #EVT_SWITCH
+    ldx     ghostSwitchObj
+    jmp     defaultEventHandler ; tail call
 found:
     lda     ghostStepsLeft,y
     bne     done                ; already running: ignore the press
-    lda     #GHOST_STEPS
+    sty     ghostIndex          ;   (no flash: shows it isn't armed)
+    ldx     ghostSwitchObj      ; flash + click (the clunk replaces it)
+    jsr     pressSwitch
+    ldy     ghostIndex
+    lda     ghostSeconds,y      ; timer steps: a second each, the last
+    clc                         ;   one in quick steps
+    adc     #GHOST_QUICK_STEPS-1
     sta     ghostStepsLeft,y
-    sty     ghostIndex
     lda     ghostFrom,y         ; armed -> running color
     ldx     ghostTo,y
     jmp     ghostSwap           ; tail call
+
 notSwitch:
     cmp     #EVT_TIMER
     bne     default
     cpx     #GHOST_TIMER
     bcc     default             ; (timer 0: tunes, A = EVT_TIMER)
-    cpx     #GHOST_TIMER+GHOST_COUNT
-    bcs     default
     txa
     sec
-    sbc     #GHOST_TIMER
-    tax                         ; X = ghost
+    sbc     #GHOST_TIMER        ; A = the level's ghost number
+    cmp     ghostLevelCount
+    bcs     notMine             ; not one of this level's ghost timers
+    clc
+    adc     ghostFirst
+    tax                         ; X = its row
     stx     ghostIndex
     dec     ghostStepsLeft,x
     beq     back
@@ -4655,6 +4826,8 @@ back:
     lda     ghostTo,y
     ldx     ghostFrom,y
     jmp     ghostSwap           ; tail call
+notMine:
+    lda     #EVT_TIMER          ; (X is still the timer)
 default:
     jmp     defaultEventHandler ; tail call
 done:
@@ -4692,9 +4865,9 @@ done:
 .endproc
 
 ; The player is inside something a ghost swap made solid (a door closed on
-; them): push them one column right (always open beside level_blue_2's
-; doors; right, not left, so the last door can't be used to skip to the
-; exit). Crushed if that is solid too
+; them): push them one column right (the ghost levels keep it open right of
+; every door; right, not left, so blue_2's last door can't be used to skip
+; to the exit). Crushed if that is solid too
 .proc   ghostPushOut
     ldx     playerXHi
     inx
@@ -4710,7 +4883,8 @@ crush:
     jmp     killPlayer          ; tail call
 .endproc
 
-; Start ghost ghostIndex's timer for its next step (quick in the last second)
+; Start ghost ghostIndex's timer (GHOST_TIMER + its number in the level)
+; for its next step (quick in the last second)
 .proc   ghostTimer
     ldx     ghostIndex
     lda     #GHOST_STEP_TICKS
@@ -4721,6 +4895,8 @@ crush:
 :
     pha
     txa
+    sec
+    sbc     ghostFirst          ; the level's ghost number
     clc
     adc     #GHOST_TIMER
     tax                         ; X = its timer
@@ -4885,6 +5061,7 @@ playerHitSpike: .byte   0       ; non-zero if a spike was touched this tick
 playerStartX:   .byte   0       ; respawn column (level start or checkpoint)
 playerStartY:   .byte   0       ; respawn row
 playerActive:   .byte   $80     ; bit 7 set while alive and on the playfield
+deathTicks:     .byte   0       ; ticks left frozen after a death (gameTick), 0 = playing
 bumpSideX:      .byte   0       ; cell walked into this tick (checkSwitch)
 bumpSideY:      .byte   $FF     ;   row, $FF = none
 bumpHead:       .byte   0       ; non-zero if the head bumped this tick
@@ -4919,10 +5096,10 @@ soundPitch:     .byte   0       ; delay count (half period ~5 * n + 30 cycles)
 soundSlide:     .byte   0       ; added to soundPitch every tick (signed)
 
 ; Sound tables, indexed by SND_*
-;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch  hop     bubble  clunk   clink
-soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200,    50,     150,    170,    30
-soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5,    <-6,    <-12,   5,      0
-soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36,     5,      4,      6,      3
+;                       jump    land    ride    crack   crumble death   checkpoint  bump    level   drip    pew     switch  hop     bubble  clunk   clink   click
+soundPitchTable:.byte   40,     120,    180,    30,     60,     100,    80,         150,    180,    35,     20,     200,    50,     150,    170,    30,     60
+soundSlideTable:.byte   <-2,    8,      0,      6,      10,     6,      <-4,        10,     <-8,    <-6,    8,      <-5,    <-6,    <-12,   5,      0,      0
+soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,         3,      20,     3,      6,      36,     5,      4,      6,      3,      2
 ; jump: ~2.2KHz rising, land: ~800Hz falling thud, ride: ~520Hz tick each
 ; platform move, crack: ~2.8KHz short (ledge stepped on / about to fall),
 ; crumble: ~1.5KHz falling to ~550Hz (ledge gone), death: ~940Hz falling
@@ -4937,7 +5114,8 @@ soundTicksTable:.byte   10,     4,      2,      4,      12,     16,     16,     
 ; (bossRise starts each at a random pitch 120..183, ~810..540Hz, rising
 ; about a third in 4 ticks), clunk: ~580Hz falling to ~510Hz, short and
 ; low (ghost ledge turns solid / back), clink: ~2.8KHz very short (ghost
-; ledge, each second while solid)
+; ledge, each second while solid), click: ~1.5KHz, 2 ticks (a switch
+; press that counts: pressSwitch)
 SOUND_COUNT = * - soundTicksTable
 .assert soundTicksTable - soundSlideTable = SOUND_COUNT, error, "sound tables differ in length"
 .assert soundSlideTable - soundPitchTable = SOUND_COUNT, error, "sound tables differ in length"
@@ -5018,8 +5196,15 @@ swapToBottom:   .byte   0
 swapRow:        .byte   0
 swapRows:       .byte   0
 swapCols:       .byte   0
-ghostStepsLeft: .res    GHOST_COUNT ; blue2: per ghost, timer steps left, 0 = armed
-ghostIndex:     .byte   0       ; blue2: ghost being handled (GHOST_*)
+ghostStepsLeft: .res    GHOST_COUNT ; ghostEvents: per ghost row, timer steps left, 0 = armed
+ghostIndex:     .byte   0       ; ghostEvents: ghost row being handled
+ghostFirst:     .byte   0       ; ghostEvents: the level's first ghost row
+ghostLevelCount:.byte   0       ; ghostEvents: the level's number of ghosts (0 = none)
+ghostSwitchObj: .byte   0       ; ghostEvents: the switch object pressed
+switchPaint:    .byte   0       ; paintSwitch: color
+switchIndex:    .byte   0       ; paintSwitch: object
+switchRows:     .byte   0       ; paintSwitch: rows left
+switchCols:     .byte   0       ; paintSwitch: columns left in the row
 bossRiseStep:   .byte   0       ; boss1: byte rows of him showing
 bossPhase:      .byte   0       ; boss1: BOSS_PHASE_*
 removeType:     .byte   0       ; removeObjects: OBJ_* to remove
@@ -5175,15 +5360,16 @@ levelNext:
     .byte   LEVEL_GREEN_BOSS    ; green_2
     .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
     .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
-    .byte   LEVEL_WARP          ; blue_2 (no boss yet: hole stays open)
+    .byte   LEVEL_BLUE_3        ; blue_2
+    .byte   LEVEL_WARP          ; blue_3 (no boss yet: hole stays open)
 .assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            blue2Events
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"

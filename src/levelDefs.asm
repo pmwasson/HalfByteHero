@@ -31,5 +31,6 @@ LEVEL_PAGES         = LEVEL_SIZE / 256
     LEVEL_YELLOW_1              ; 6
     LEVEL_GREEN_BOSS            ; 7
     LEVEL_BLUE_2                ; 8
+    LEVEL_BLUE_3                ; 9
     LEVEL_COUNT
 .endenum

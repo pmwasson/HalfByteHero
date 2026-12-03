@@ -58,11 +58,22 @@ planned, so the player must not follow the friend out.
 
 ## Engine design
 
-- **Display:** 60Hz double buffering. `gameLoop` per page: `readInput`,
-  `moveObjects`, `playerUpdate`, `checkObjects`, `checkRegions`,
-  `updateTimers`, `processEvents`, `updateScrollOffset`, `drawScreen1/2`,
-  `drawBulletWarnings`, `drawActors`, `drawPlayer`, (`drawSpillFlash` in
-  debug), `waitVBL`, flip.
+- **Display:** 60Hz double buffering. `gameLoop` per page: `gameTick`
+  (`readInput`, `moveObjects`, `playerUpdate`, `checkObjects`,
+  `checkRegions`, `updateTimers`, `processEvents`, `updateScrollOffset`),
+  `drawScreen1/2`, `drawBulletWarnings`, `drawActors`, `drawPlayer`,
+  `drawDeathSpot`, (`drawSpillFlash` in debug), `waitVBL`, flip.
+- **Death freeze:** the default `EVT_PLAYER_DEATH` handler sets
+  `deathTicks` = `DEATH_TICKS` (20, 1/3 s) instead of respawning. While
+  it counts down, `gameTick` only runs `readInput` (Esc quits; Return is
+  ignored, the player is already dead): objects, timers, events and the
+  camera all freeze, so a death doesn't use up a ghost's time. The frozen
+  level is drawn with a white pixel blinking where the player died
+  (`drawDeathSpot`, `DEATH_BLINK` bit 2; tested by the author: blinking
+  inside a crushing platform reads well); at 0 `respawnPlayer` and play
+  resumes. (A 2-frame white screen flash was tried and removed: the
+  author found it annoying.) `DEATH_KEY` (Return) respawns quietly at once as before.
+  `startLevel` clears `deathTicks`.
 - **background** (`$C00` bytes, page aligned, 128 columns wide, wrapping) is
   both the picture and the collision map. `drawScreen1/2` are unrolled
   copies (~10K cycles, ~57% of a frame).
@@ -139,16 +150,16 @@ planned, so the player must not follow the friend out.
 - Level handlers handle what they want and `jmp defaultEventHandler` for
   the rest (A/X/Y unchanged). Examples: `boss1Events` (switch →
   `swapColorRect` + `SND_SWITCH`), `titleEvents` (title tune),
-  `blue2Events` (ghosts).
+  `ghostEvents` (ghosts, blue_2 and blue_3).
 
 | Event | X | Y | Default |
 | --- | --- | --- | --- |
 | `EVT_LEVEL_START` 0 | levelId | | nothing |
 | `EVT_LEVEL_END` 1 | | | `advanceLevel` (level sound, next level, wraps to 0); Space cheat posts it |
 | `EVT_FALL_OFF` 2 | column | | posts `EVT_LEVEL_END` |
-| `EVT_PLAYER_DEATH` 3 | `DEATH_SPIKE/CRUSH/DRIP/BULLET/KEY` | | death sound (not for KEY = Return), `respawnPlayer` |
+| `EVT_PLAYER_DEATH` 3 | `DEATH_SPIKE/CRUSH/DRIP/BULLET/KEY` | | death sound, freeze (`deathTicks`), then `respawnPlayer`; KEY = Return: quietly, at once |
 | `EVT_CHECKPOINT` 4 | object | | checkpoint sound |
-| `EVT_SWITCH` 5 | object | `SWITCH_TOP/BELOW/SIDE` | nothing (acts as background) |
+| `EVT_SWITCH` 5 | object | `SWITCH_TOP/BELOW/SIDE` | `pressSwitch` (flash + click; otherwise acts as background) |
 | `EVT_TIMER` 6 | timer | | `TUNE_TIMER` (0): `tuneTimer` (next note); others nothing |
 | `EVT_SOUND_END` 7 | `SND_*` | | nothing (not posted when a sound is replaced) |
 | `EVT_TUNE_END` 8 | `TUNE_*` | | nothing (posted after the last note + gap) |
@@ -168,7 +179,7 @@ planned, so the player must not follow the friend out.
   objects untouched (keep moving objects out). ~45 cycles/pixel. Returns
   carry set if the player is active and now inside a solid pixel. Meant
   for a ghost ledge: a switch swaps the shadow color to a solid color
-  unused elsewhere in the level, a timer swaps it back (`blue2Events`).
+  unused elsewhere in the level, a timer swaps it back (`ghostEvents`).
 - **Friends** (generic, used by title and boss): `addFriend` (X = column,
   Y = standing row, A = color; returns X = index) uses actors
   0..friendCount-1. A handler calls `updateFriends` every `FRIEND_TICKS`
@@ -241,20 +252,25 @@ planned, so the player must not follow the friend out.
 - **levelNext** (with `levelHandlerLo/Hi` just before the page-aligned
   `lineOffset` table, so they fill its padding; one entry per level, asserted):
   the level `advanceLevel` goes to (falling off by default, the Space
-  cheat). green_1 → green_2 → green_boss; blue_1 → blue_2; bosses → warp;
-  blue_2, purple_1, yellow_1 → warp for now (no bosses yet, so their holes
+  cheat). green_1 → green_2 → green_boss; blue_1 → blue_2 → blue_3;
+  bosses → warp; blue_3, purple_1, yellow_1 → warp for now (no bosses yet, so their holes
   stay open: only bosses set `bossesDefeated`).
-- **Ghosts** (`blue2Events`, level_blue_2): timed color swaps, one row
-  per switch in the `ghost*` tables (`ghostSwitchX` = the switch's objX,
-  `ghostFrom/To`, `ghostRectX/Y/W/H`), each on timer `GHOST_TIMER`+i with
-  its own `ghostStepsLeft`, so both can run at once (`ghostIndex` = the
-  one being handled). Medium blue ($6) = a solid ghost in this level
-  (author's art: the doors match the solid ledge); it's only in the door
-  rectangle, and the rectangles don't overlap, so sharing it is safe.
-  `GHOST_LEDGE`: upper switch (22,20), the 3 pink (shadow) platforms
-  (row 11, columns 20–60) → medium blue (solid). `GHOST_DOORS`: lower
+- **Ghosts** (`ghostEvents`, the handler of level_blue_2 and
+  level_blue_3): timed color swaps, one row per switch in the shared
+  `ghost*` tables (`ghostLevel` = levelId, `ghostSwitchX` = the switch's
+  objX, `ghostSeconds`, `ghostFrom/To`, `ghostRectX/Y/W/H`). A level's rows must be
+  together, at most `GHOST_MAX` = 3 (one timer each). `EVT_LEVEL_START`
+  finds them (`ghostFirst`, `ghostLevelCount`; 0 = none); the level's
+  ghost k uses timer `GHOST_TIMER`+k with its own `ghostStepsLeft`, so
+  they can run at once (`ghostIndex` = the row being handled). Medium blue
+  ($6) = a solid ghost (author's art: the doors match the solid ledge);
+  it's only in the door rectangle, and a level's rectangles don't overlap,
+  so sharing it is safe. Moving a switch or a ghost in the art means
+  updating its row by hand (blue_2's upper switch moved once and stopped
+  working). blue_2: ledge = upper switch (22,20), the 3 pink (shadow)
+  platforms (row 11, columns 20–60) → medium blue (solid); doors = lower
   switch (71,38), the 6 medium blue doors (columns 15–59, rows 32–40) →
-  pink (open). Pink
+  pink (open). blue_3: see Levels. Pink
   is the only possible "open" color: swapping to the background couldn't
   be undone. A swap that leaves the player inside something solid (a
   door closing on them) pushes them one column right (`ghostPushOut`;
@@ -262,11 +278,11 @@ planned, so the player must not follow the friend out.
   last door can't skip to the exit), or `DEATH_CRUSH` if that's solid. The door swap is
   405 pixels, ~18K cycles: may drop a frame. Each switch (if its
   `ghostStepsLeft` = 0) swaps with `swapColorRect` + `SND_CLUNK`,
-  for `GHOST_SECONDS`=8 s (tested: author says 8 is right; 3 too short, 10 too easy): `SND_CLINK` every second
-  (1–7 s), plus 2 quick clinks in the last second (`GHOST_QUICK_STEPS`=3
-  steps of `GHOST_QUICK_TICKS`=20: 7⅓, 7⅔ s), swapped back + clunk at
-  8 s, then re-armed; presses meanwhile are ignored. `ghostStepsLeft`
-  counts timer steps (`GHOST_STEPS` = 10). `EVT_LEVEL_START` re-arms.
+  for its `ghostSeconds` (blue_2: 8 s, tested: author says 8 is right; 3 too short, 10 too easy; blue_3's bridge 10 s, the author's choice for its round trip): `SND_CLINK` every second
+  (e.g. 1–7 s of 8), plus 2 quick clinks in the last second (`GHOST_QUICK_STEPS`=3
+  steps of `GHOST_QUICK_TICKS`=20: 7⅓, 7⅔ s of 8), swapped back + clunk at
+  the end, then re-armed; presses meanwhile are ignored. `ghostStepsLeft`
+  counts timer steps (seconds + `GHOST_QUICK_STEPS` − 1). `EVT_LEVEL_START` re-arms.
 - **Beaten worlds:** `bossesDefeated` (`DEFEATED_GREEN/BLUE/PURPLE/YELLOW`
   = $01/$02/$04/$08, hole order, `warpHoleBit`); `bossSwitch` sets
   green. Each warp start fills every beaten hole: `copyArea` of its 10
@@ -321,13 +337,36 @@ planned, so the player must not follow the friend out.
   emulator against levels.bin) → reset queue/timers, pick handler →
   `initObjects` → player start → `playerInit` → post
   `EVT_LEVEL_START`.
-- Order (= ids 0–8): 0 `level0` (title page), 1 `level_warp` (pick a
+- Order (= ids 0–9): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
   5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`,
-  8 `level_blue_2` (appended; play order comes from `levelNext`). Procs are
+  8 `level_blue_2`, 9 `level_blue_3` (appended; play order comes from
+  `levelNext`). Procs are
   `level0Data`, `levelWarpData`, `levelBlue1Data`, … Worlds: each has a
   friend whose color matches the world, 2–4 levels + a boss (planned).
   The boss level's dark green spike color is intentional.
+- **level_blue_3** (a PLACEHOLDER: Claude's draft 2, generated by a
+  script; the author plans to redraw it by hand, so expect the layout,
+  the switch positions and its `ghost*` rows to change): interlocked
+  ghosts plus a horizontal platform. Start (5,1) falls onto a ledge; a lift
+  (columns 10–13, rows 9–34, a magenta pool under it so it can't be
+  skipped) to a corridor with 2 drips and a checkpoint (28); a spike hall
+  over a magenta pool: crumbling ledge (34), a light blue horizontal
+  platform (columns 40–47, row 37), switch 1 on a pillar (49–51, row 34),
+  crumbling ledge (53), a landing with a checkpoint (58) and a 2 pixel
+  medium blue trapdoor (59–60, row 37). Switch 1 makes the 4 pink bridge
+  platforms (row 37, columns 62–93) solid for 10 s; 3 drips fall in its
+  gaps (68, 77, 86). Switch 2 is vertical in the wall at the bridge's end
+  (column 94, rows 34–36): it opens the trapdoor and the 4 sluice doors
+  (columns 33, 40, 47, 54, rows 42–45) for 8 s, so the player must cross
+  the bridge back before switch 1's 10 s run out (~78 columns at
+  10 columns/s: ~2 s of slack, untuned), drop through the trapdoor and
+  walk left through the doors (spike patches between them) to the exit
+  hole at 30–32. Ghost rows: bridge (switch 49, 10 s, rectangle 62,37
+  32×1), doors (switch 94, 8 s, one rectangle 33,37 28×9 for the trapdoor
+  and the doors = 252 pixels, ~11K cycles). The trapdoor closing while
+  the player falls through row 37 crushes them (rock right of it). The
+  shadow ring is hidden in the rock at 115–117, rows 10–12.
 - **Color conventions** (author's, all worlds except yellow): moving
   platforms light blue, checkpoints yellow, crumbling ledges orange,
   switches aqua, drips = the spike color (poison). Spike colors: blue and
@@ -340,10 +379,10 @@ planned, so the player must not follow the friend out.
   `Level` line; a `LEVEL_*` entry at the same position in the
   `levelDefs.asm` enum; a `levelNext` entry and a `levelHandlerLo/Hi`
   entry for its id in `game.asm`.
-- **Memory:** the binary loads at `$2000`, 16234 bytes incl. the `$3A`
-  byte header (16,176 on disk), code + packed levels ending at `$5F2F`
-  (asserted below `$BF00`): ~7.8K code/data + 8.3K levels. Code and
-  levels share the ~24K left below `$BF00` (~26 more average levels; each
+- **Memory:** the binary loads at `$2000`, 17258 bytes incl. the `$3A`
+  byte header (17,200 on disk), code + packed levels ending at `$632F`
+  (asserted below `$BF00`): ~8K code/data + 9.2K levels (10). Code and
+  levels share the ~23K left below `$BF00` (~25 more average levels; each
   1K of code costs about one level). If it runs out: aux memory (as in
   commit a7351ab) or LZ packing.
 
@@ -430,7 +469,18 @@ platforms; tested).
   walking onto it), head bumps it (`bumpHead`) or walks/jumps into its side
   (`bumpSideX/Y` from `playerMoveX`); just being beside/under it doesn't
   count (author's choice). Posts `EVT_SWITCH` once; the latch clears when
-  none of the player's 4 neighbors is part of it. What it does is up to
+  none of the player's 4 neighbors is part of it. **Press feedback:**
+  `pressSwitch` (X = object) paints the switch white in the background
+  (`paintSwitch`; white is solid like the switch and presses go by
+  position) for `SWITCH_FLASH`=8 ticks, timed in `objDir` (unused by
+  switches before) and counted down in `checkSwitch`, which repaints
+  `objColor` (so the converter's switch color is now used), and plays
+  `SND_CLICK` (pitch 60, 2 ticks). The default handler calls it for every
+  `EVT_SWITCH`; level handlers call it only for presses they act on:
+  `ghostEvents` when a ghost starts (not while it runs, so no flash = not
+  armed; switches that aren't ghost switches go to the default),
+  `bossSwitch` on the first press. Their own sound (clunk, switch)
+  replaces the click on the same tick. What it does is up to
   the level handler, e.g. `swapColorRect` (the old whole-level
   `clearColor` was removed: a rectangle is much faster).
 
@@ -442,10 +492,10 @@ the slide. `playSound` replaces, `playSoundIfIdle` only plays if silent or
 the same sound. Keep pitch ≤ ~200 so VBL latency stays low.
 
 ```
-;   jump land ride crack crumble death checkpoint bump level drip pew switch hop bubble clunk clink
-soundPitchTable: 40,120,180,30,60,100,80,150,180,35,20,200,50,150,170,30
-soundSlideTable: <-2,8,0,6,10,6,<-4,10,<-8,<-6,8,<-5,<-6,<-12,5,0
-soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4,6,3
+;   jump land ride crack crumble death checkpoint bump level drip pew switch hop bubble clunk clink click
+soundPitchTable: 40,120,180,30,60,100,80,150,180,35,20,200,50,150,170,30,60
+soundSlideTable: <-2,8,0,6,10,6,<-4,10,<-8,<-6,8,<-5,<-6,<-12,5,0,0
+soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4,6,3,2
 ```
 
 - "Progress" sounds rise, "bad" sounds fall. Checkpoint and level should

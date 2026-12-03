@@ -56,6 +56,10 @@
 .include "level_blue_2.asm"
 .endproc
 
+.proc levelBlue3Data            ; chained ghosts
+.include "level_blue_3.asm"
+.endproc
+
 levelsEnd:
 
 ; Check each level's size and that it sits at its LEVEL_* number
@@ -73,5 +77,6 @@ levelsEnd:
     Level   levelYellow1Data,   LEVEL_YELLOW_1
     Level   levelGreenBossData, LEVEL_GREEN_BOSS
     Level   levelBlue2Data,     LEVEL_BLUE_2
+    Level   levelBlue3Data,     LEVEL_BLUE_3
 
 .assert levelsEnd - level0Data::levelData = LEVEL_COUNT * LEVEL_SIZE, error, "a level is missing a Level line or LEVEL_* entry"
