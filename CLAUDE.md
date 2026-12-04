@@ -287,8 +287,11 @@ planned, so the player must not follow the friend out.
   working). blue_2: ledge = upper switch (22,20), the 3 pink (shadow)
   platforms (row 11, columns 20–60) → medium blue (solid); doors = lower
   switch (71,38), the 6 medium blue doors (columns 15–59, rows 32–40) →
-  pink (open). blue_3: 4 ghosts, see Levels. blue_boss: 1, the
-  switch's cooldown (see Levels). Pink
+  pink (open). blue_3: 4 ghosts, see Levels. blue_boss: 1, timer only
+  (`ghostFrom` = `ghostTo`: `ghostSwap` swaps nothing, the debug art
+  check skips it; the clunk and clinks still play), the switch's
+  cooldown (gray while it runs; author removed the ledge once switches
+  showed active/inactive). Pink
   is the only possible "open" color: swapping to the background couldn't
   be undone. A swap that leaves the player inside something solid (a
   door closing on them) pushes them one column right (`ghostPushOut`;
@@ -370,12 +373,12 @@ planned, so the player must not follow the friend out.
 - **level_blue_3** (the author's design; tested and liked; replaced
   Claude's generated placeholder). Start (55,2).
   Four ghosts (all 8 s), switches matched by objX:
-  top left switch (13,6, light green) → top middle pink ledge (columns
-  62–68, row 12); top right switch (116,6, light green) → the medium blue
-  horizontal door (62–68, row 18) turns pink (open); lower middle switch (52,37, dark green) → the 2
+  top left switch (13,6) → top middle pink ledge (columns
+  62–68, row 12); top right switch (116,6) → the medium blue
+  horizontal door (62–68, row 18) turns pink (open); lower middle switch (52,37) → the 2
   bottom pink ledges (rectangle 38,37 33×1: 38–48, 58–70); lower
-  left switch (32,37, dark green) → the medium blue door (column 73, rows
-  32–42, gray caps at rows 31 and 43) turns pink (open). Ledges turn
+  left switch (32,37) → the medium blue door (column 73, rows
+  31–42, gray caps at rows 30 and 43) turns pink (open). Ledges turn
   medium blue (solid). Medium blue is the ghost swap color: the doors
   are drawn in it (closed = solid), ledges turn it; it's in no other
   pixel, and the rectangles don't overlap. The shadow ring
@@ -383,7 +386,7 @@ planned, so the player must not follow the friend out.
   it (117, rows 29–30): open decoration, outside every ghost rectangle.
   Pink must be the shadow color, or the ghosts do nothing useful. Right
   of the door is open on all its rows (push-out is safe). 6 crumbling
-  ledges on row 12 (12, 28, 44, 81, 98, 115). Checkpoints (65,29),
+  ledges on row 12 (12, 28, 44, 81, 98, 115). Checkpoints (22,11) (so dying can't skip the wait for the ghost bridge), (65,29),
   (75,11), (78,37) and (109,11); the last is there so hitting the top
   right switch and dying can't respawn the player back in the middle.
   Switches never set the respawn point here (author's choice: a
@@ -400,9 +403,9 @@ planned, so the player must not follow the friend out.
   it (columns 29–39, rows 31–33: Nibble lands there when the crumbling
   ledges are gone; author's change, replacing a lava → wall swap in
   the outro), the exit plug (medium blue, column 1, rows 42–47), a
-  staircase of 5 light gray crumbling ledges (rows 27…11) up to the switch (35–37, row 6, in a gray box) with a
-  pink ghost ledge under it (34–38, row 7; shadow ring at 111–113,
-  rows 4–6). Off screen: arm-up frame (rock in hand) columns 41–63 and
+  staircase of 5 light gray crumbling ledges (rows 27…11) up to the
+  switch (35–37, row 6, in a dark blue box, nothing under it; no
+  shadow color). Off screen: arm-up frame (rock in hand) columns 41–63 and
   straight-arms frame 79–101, rows 8–31, both drawn at columns 1–23
   (they're 38 apart, so offsets +40 and +78: the bodies line up); rows
   6–7 and 32–33 of the copies are blank, so a 26-row copy erases above
@@ -433,8 +436,8 @@ planned, so the player must not follow the friend out.
   after column 35 (the wall is 39). Touching a non-transparent pixel of
   the art kills (`DEATH_BOULDER`). Simulated: an idle Nibble on the
   bricks gets hit.
-  Switch: a row in the `ghost*` tables (cooldown 8 s, the pink ledge
-  turns medium blue); `blueBossEvents` passes everything it doesn't
+  Switch: a timer-only row in the `ghost*` tables (cooldown 8 s, the
+  switch gray meanwhile); `blueBossEvents` passes everything it doesn't
   handle to `ghostEvents`. `blueSwitch`: during the fight, with the
   ghost armed and no pillar exploding, the press goes to `ghostEvents`
   first, then `bluePillarHit`: each pillar left takes the next one's art
@@ -458,9 +461,30 @@ planned, so the player must not follow the friend out.
   3 presses (one during the cooldown ignored), outro to the end; rows
   42–47 unchanged except the exit, no medium blue left, the sink area
   empty.
+- **Purple boss plan** (discussed, not built; purple = the moving
+  platform world): a skull whose jaws slowly close as he bites; Nibble
+  crosses the mouth over the teeth before they close (author's idea).
+  Moving platforms only outside the skull (author's choice): platforms
+  draw along their paths and don't know about boss art, so none may be
+  in the jaws' reach. Engine fit: jaw steps = `copyArea` from an off
+  screen copy (2 rows a step: whole bytes; 1 would need a second,
+  shifted copy), reopening = the same backwards; new: after a jaw step,
+  Nibble inside a solid pixel = `DEATH_CRUSH`. The teeth are plain solid
+  rock, not deadly to touch (author: hard enough without; only being
+  crushed kills). Proposed, not decided: 3 rounds alternating sides (a
+  switch at each end, faster each time), upper jaw only or both, the
+  pink friend caged in an eye socket.
+  Alternative the author may also draw, to compare: the Crusher, a giant
+  purple stone face/piston at the top of a locked screen that flashes,
+  slams down a set distance and slowly rises; Nibble rides platforms
+  between safe pockets to switches that jam it (reach shrinks / a pocket
+  opens), 3 presses. Same engine pieces: `copyArea` frames in byte steps,
+  the crush check after a step, a ghost row as the switch cooldown, the
+  blue boss's script/outro pattern; its reach must also stay clear of
+  every platform path.
 - **Color conventions** (author's, all worlds except yellow): moving
   platforms light blue, checkpoints yellow, crumbling ledges orange,
-  switches aqua, drips = the spike color (poison). Spike colors: blue and
+  switches aqua (gray when inactive, set by code), drips = the spike color (poison). Spike colors: blue and
   purple magenta ($1; the author didn't like pink in purple, so the two
   worlds share it), green dark green. Background black
   with dark blue / brown / purple walls. Ghost (shadow) pink / solid
@@ -470,9 +494,9 @@ planned, so the player must not follow the friend out.
   `Level` line; a `LEVEL_*` entry at the same position in the
   `levelDefs.asm` enum; a `levelNext` entry and a `levelHandlerLo/Hi`
   entry for its id in `game.asm`.
-- **Memory:** the binary loads at `$2000`, 20074 bytes incl. the `$3A`
-  byte header (20,016 on disk), code + packed levels ending at `$6E2F`
-  (asserted below `$BF00`): ~9.8K code/data + 10K levels (11). Code and
+- **Memory:** the binary loads at `$2000`, 20586 bytes incl. the `$3A`
+  byte header (20,528 on disk), code + packed levels ending at `$702F`
+  (asserted below `$BF00`): ~10.1K code/data + 10.2K levels (11). Code and
   levels share the ~20K left below `$BF00` (~22 more average levels; each
   1K of code costs about one level). If it runs out: aux memory (as in
   commit a7351ab) or LZ packing.
@@ -592,10 +616,28 @@ platforms; tested).
   `EVT_SWITCH`; level handlers call it only for presses they act on:
   `ghostEvents` when a ghost starts (not while it runs, so no flash = not
   armed; switches that aren't ghost switches go to the default),
-  `bossSwitch` on the first press. Their own sound (clunk, switch)
+  `bossSwitch` for the lit switch. Their own sound (clunk, switch)
   replaces the click on the same tick. What it does is up to
   the level handler, e.g. `swapColorRect` (the old whole-level
   `clearColor` was removed: a rectangle is much faster).
+  **Inactive = gray** (author's request, everywhere): `switchOff` /
+  `switchOn` (X = switch) → `setSwitchColor` (sets `objColor`, paints
+  now unless it's flashing, then `checkSwitch` paints it when the flash
+  ends). Off = `SWITCH_OFF_COLOR` gray ($5); on = the switch's own
+  color from the level (`objOnColor`, a game-memory table filled from
+  `objColor` by `initObjects`; author's request, so switches can be
+  color coded). `ghostEvents`: off while the ghost runs, on when it
+  re-arms (`ghostObj` = each
+  row's switch object, stored at the press). Green boss: the switch to
+  press on, the other off, both gray once beaten. Blue boss: gray
+  during the cooldown and for good after the last pillar (presses then
+  ignored; its timer-1 hook re-grays it when the ghost re-arms). Plain
+  switches (default handler) stay on. Don't use gray as a level's
+  background or shadow color if it has switches (yellow_1's background
+  is gray $5, no switches yet): a gray switch would be open, not solid.
+  Emulator-tested: blue_2, blue_3 (gray after the flash, back on 481
+  ticks later; with switches recolored light green/yellow they come
+  back in their own colors), the blue boss, the green boss.
 
 ## Sound
 
@@ -649,18 +691,35 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4,6,3,2
   rising should be heard). Caged friend (aqua, `BOSS_FRIEND_X/Y` = 36,30,
   removed from level_green_boss.png and made friend 0): stands during the intro,
   hops (timer 2) after the unlock; cage interior rows 27–30 fits the
-  3-row hop. Switch (`bossSwitch`) starts the outro, controls locked
-  throughout: `swapColorRect` medium blue → background in two
+  3-row hop. Two switches, pressed in turn (author's design, so the
+  player crosses under the drips 4 times): `bossSwitchOrder` = objX 36
+  (right), 1 (left, in the start area), 36, then the exit on the left.
+  `bossPresses` counts; `bossLightSwitches` paints the one to press
+  on and the other off (`switchOn` / `switchOff`, all off once beaten). The gray one, or any press while
+  his face flashes or in the outro, does nothing (no flash). Each press:
+  `pressSwitch`, respawn = the player's position (dying can't skip a
+  ride), the next switch lit, and he's hurt: he sinks 2 rows
+  (`bossLower`, one step of the sink, drawn from the hurt copy:
+  `bossSrcX` = hurt from the first hit on; author's request), then
+  `BOSS_PHASE_HURT`, `bossHurtStep` swaps his face (`bossFace`: the
+  rectangle columns 11–27, rows 20–27 where the copies differ, 2 rows
+  lower per byte row sunk) between the hurt
+  (squinting) copy at 98–124 (`BOSS_HURT_SRC_X`, author's art; rows
+  14–15 above it blank too) and the normal one, with a bubble.
+  `BOSS_HURT_FLASH` = 0 (author's choice for now): hurt held 60 ticks
+  (`BOSS_HURT_SWAPS` 1), then normal; 1 (tested, liked, kept as an
+  option): flashes, 7 swaps × 8 ticks (~1 s, ending normal). The last press ends hurt and starts the outro, controls
+  locked throughout: `swapColorRect` medium blue → background in two
   rectangles that hold all of the level's medium blue, each as small as
   possible: the cage (`BOSS_CAGE_*`: columns 34–39, rows 26–30) and the
   player's way out on the far left (`BOSS_EXIT_*`: columns 1–3, rows
   12–47), ~6K cycles together, `lockInput`,
-  `removeObjects(OBJ_DRIP)` (drips gone for good: easy way back),
-  `SND_SWITCH`, respawn = the player's position (so dying can't skip the
-  platform ride back), friend stands. `bossPhase` (`BOSS_PHASE_INTRO /
-  SINK / SONG / CHEER`) drives timer 1 (`bossStep`): after
-  `BOSS_SINK_DELAY`=36 (the switch sound) `bossSink` = the rise in
-  reverse with the same bubbles (each step copies the rows left plus the
+  `removeObjects(OBJ_DRIP)` (drips gone for good: easy way back;
+  author's choice), `SND_SWITCH`, friend stands. `bossPhase` (`BOSS_PHASE_INTRO /
+  SINK / SONG / CHEER / HURT`) drives timer 1 (`bossStep`): after the
+  hurt flash `bossSink` (`bossLower` steps) = the rise in reverse from
+  the hurt copy (`bossSrcX`, so he sinks squinting) with the same
+  bubbles, going on from where the hits left him (7 byte rows) (each step copies the rows left plus the
   blank rows 14–15 above the copy to erase; those must stay blank);
   `BOSS_OUTRO_DELAY`=60; `TUNE_TITLE` (the happy tune; its
   `EVT_TUNE_END` → CHEER phase, while `TUNE_BOSS`'s end = intro unlock);
@@ -669,10 +728,11 @@ soundTicksTable: 10,4,2,4,12,16,16,3,20,3,6,36,5,4,6,3,2
   the switch had opened the right wall there, and columns 40–63 are
   empty, so the player could leave off screen and fall off → title) and
   unlocks. The cage bars and wall gaps are medium blue (was light blue,
-  so the platform could be light blue like every level's); the switch is
-  aqua like every switch, stays after the press, and `bossSwitch` ignores
-  presses once `bossPhase` is past `BOSS_PHASE_INTRO`. `bossShow` = the shared copy + bubble. Simulated: each sink
-  step equals the matching rise step, area blank at the end.
+  so the platform could be light blue like every level's). `bossShow` =
+  the shared copy (`bossSrcX`) + bubble. Emulator-tested: unlit presses
+  ignored, colors swap, each hit drawn hurt 2 rows lower and back to
+  the normal face a second later, the last press sinks him hurt (each
+  step = the top of the hurt copy), beaten and unlocked at the end.
 - **removeObjects** (A = `OBJ_*`): erases every row object of that type
   from the background and sets it to `OBJ_NONE` (not checkpoints).
   Verified by a pixel
@@ -708,6 +768,8 @@ enables:
   their whole width each step; maybe NTSC edge fringing on gray/light
   blue. Untested ideas: AppleWin RGB vs TV mode, a black background copy;
   art fix = thicker or irregular walls, background detail.
+- Green boss hurt face: `BOSS_HURT_FLASH` (hold vs flash) is temporary;
+  once the author decides, remove the other option and the flag.
 - Not done / offered: seed `random` from the first input; migrate
   `images/test.png` (not in the build).
 - Declined by the author: per-platform speeds; joystick/keyboard mode keys.

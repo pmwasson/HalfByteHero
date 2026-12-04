@@ -1926,6 +1926,8 @@ mod:
     bcs     mod
     adc     #PLAT_TICKS
     sta     objPhase,x
+    lda     objColor,x          ; (a switch's own color: switchOn)
+    sta     objOnColor,x
     lda     objType,x
     beq     next                ; OBJ_NONE: empty slot
     cmp     #OBJ_CHECKPOINT
@@ -2777,9 +2779,16 @@ press:
 ; the click)
 ;
 ; paintSwitch: paint switch X's pixels color A. Preserves X
+; switchOff / switchOn (X = switch): handlers show a switch that does
+; nothing right now (a ghost running, not the one to press, a beaten
+; boss) gray (SWITCH_OFF_COLOR), and an active one in its own color from
+; the level (objOnColor, so switches can be color coded). The color goes
+; in objColor: painted now, or when its press flash ends. Preserves X
 ;-----------------------------------------------------------------------------
 
 SWITCH_FLASH        = 8         ; ticks a pressed switch shows white
+SWITCH_OFF_COLOR    = $5        ; gray: inactive (not for a level whose
+                                ;   background or shadow color is gray)
 
 .proc   pressSwitch
     lda     #SWITCH_FLASH
@@ -2788,6 +2797,25 @@ SWITCH_FLASH        = 8         ; ticks a pressed switch shows white
     jsr     paintSwitch
     lda     #SND_CLICK
     jmp     playSound           ; tail call
+.endproc
+
+.proc   switchOff
+    lda     #SWITCH_OFF_COLOR
+    bne     setSwitchColor      ; always
+.endproc
+
+.proc   switchOn
+    lda     objOnColor,x        ; its color in the level
+    ; fall through
+.endproc
+
+.proc   setSwitchColor
+    sta     objColor,x
+    ldy     objDir,x
+    bne     done                ; flashing: checkSwitch paints it after
+    jmp     paintSwitch         ; tail call
+done:
+    rts
 .endproc
 
 .proc   paintSwitch
@@ -4539,15 +4567,23 @@ done:
 ;     ends. (The drips wait while the controls are locked.)
 ;   - a friend is caged at BOSS_FRIEND_X/Y: he stands still during the
 ;     intro, then hops (BOSS_FRIEND_TIMER) once the controls unlock
-;   - its switch opens the cage by removing the switch's color (light
-;     blue) everywhere and makes where the player is the respawn point
-;     (no dying to get back to the left: he has to ride the platform).
-;     Outro (controls locked throughout, the drips removed for good so
-;     the way back is easy): the friend lands; once the switch sound is
-;     over (BOSS_SINK_DELAY) the boss sinks back into the ooze (the rise
-;     in reverse, bubbling); BOSS_OUTRO_DELAY; TUNE_TITLE (happy);
-;     BOSS_OUTRO_DELAY; the friend hops 3 times and runs off to the
-;     right; then the controls unlock
+;   - two switches, pressed in turn (bossSwitchOrder: right, left, right),
+;     so the player crosses under the drips 4 times (the last one to the
+;     exit). The switch to press is aqua, the other gray
+;     (bossLightSwitches); the gray one does nothing (no flash). Each
+;     press makes where the player is the respawn point (no dying to get
+;     across: he has to ride the platform) and hurts the boss: he sinks
+;     2 rows (bossLower; the final sink goes on from there) and his face
+;     shows the hurt (squinting) copy for a second, or with
+;     BOSS_HURT_FLASH flashes between it and the normal one (bossFace,
+;     BOSS_HURT_SWAPS of BOSS_HURT_TICKS, ~1 s), with a bubble.
+;   - the last press opens the cage and the way out (medium blue ->
+;     background). Outro (controls locked throughout, the drips removed
+;     for good so the way back is easy): the friend lands; after the
+;     flash (ending hurt) the boss sinks back into the ooze (the rise in
+;     reverse, from the hurt copy, bubbling); BOSS_OUTRO_DELAY;
+;     TUNE_TITLE (happy); BOSS_OUTRO_DELAY; the friend hops 3 times and
+;     runs off to the right; then the controls unlock
 ; bossPhase says what BOSS_TIMER does next; the end of TUNE_BOSS (intro)
 ; unlocks, the end of TUNE_TITLE (outro) leads to the cheer.
 ;-----------------------------------------------------------------------------
@@ -4556,6 +4592,7 @@ BOSS_PHASE_INTRO    = 0         ; bossPhase: rising, intro tune
 BOSS_PHASE_SINK     = 1         ; switch pressed: sinking
 BOSS_PHASE_SONG     = 2         ; sunk: pause, then the title tune
 BOSS_PHASE_CHEER    = 3         ; tune over: pause, the friend cheers, runs
+BOSS_PHASE_HURT     = 4         ; a switch pressed: his face flashing
 
 BOSS_TIMER          = 1         ; timer for the boss steps (0 is the tune)
 BOSS_FRIEND_TIMER   = 2         ; friend steps
@@ -4563,8 +4600,6 @@ BOSS_FRIEND_X       = 36        ; the caged friend (aqua), standing row
 BOSS_FRIEND_Y       = 30
 BOSS_FRIEND_COLOR   = FRIEND_GREEN_WORLD
 BOSS_FRIEND         = 0         ; his friend index
-BOSS_SINK_DELAY     = 36        ; ticks from the switch to sinking (the
-                                ; length of SND_SWITCH)
 BOSS_OUTRO_DELAY    = 60        ; ticks (1 sec) sunk -> tune, tune -> cheer
 BOSS_PLUG_X         = 39        ; medium blue pixel in the right wall the
 BOSS_PLUG_Y         = 30        ; switch removes (the friend's way out),
@@ -4580,7 +4615,24 @@ BOSS_EXIT_W         = 3
 BOSS_EXIT_H         = 36
 BOSS_X              = 6         ; boss area: left column (on screen)
 BOSS_SRC_X          = BOSS_X + 64   ; the copy of him (off screen)
+BOSS_HURT_SRC_X     = BOSS_X + 92   ; the hurt (squinting) copy, 98..124
+BOSS_FACE_X         = 11        ; where the copies differ (bossFace):
+BOSS_FACE_Y         = 20        ;   columns 11..27, rows 20..27 (whole
+BOSS_FACE_W         = 17        ;   bytes) on screen
+BOSS_FACE_H         = 8
+BOSS_HURT_FLASH     = 0         ; 1: his face flashes hurt/normal on a
+                                ;   press; 0: it stays hurt for a second
+.if BOSS_HURT_FLASH
+BOSS_HURT_SWAPS     = 7         ; face changes per press (odd: ends hurt)
+BOSS_HURT_TICKS     = 8         ;   ticks apart (~1 s in all)
+.else
+BOSS_HURT_SWAPS     = 1         ; hurt only...
+BOSS_HURT_TICKS     = 60        ;   for 1 s
+.endif
+.assert BOSS_HURT_SWAPS & 1, error, "BOSS_HURT_SWAPS must be odd (the last press sinks him hurt)"
+BOSS_PRESSES        = 3         ; switch presses to beat him
 BOSS_WIDTH          = 27        ; columns 6..32
+.assert BOSS_HURT_SRC_X + BOSS_WIDTH <= LEVEL_WIDTH, error, "hurt copy past column 127"
 BOSS_TOP            = 16        ; top row of the boss (rows BOSS_TOP-2 and
                                 ; -1 of the copy must be blank: sinking
                                 ; copies them in to erase)
@@ -4601,6 +4653,10 @@ BUBBLE_RANDOM       = $3F       ;   BUBBLE_PITCH + (random & RANDOM)
     lda     #0
     sta     bossRiseStep
     sta     bossPhase           ; BOSS_PHASE_INTRO
+    sta     bossPresses
+    lda     #BOSS_SRC_X         ; rise (and sink) from the normal copy
+    sta     bossSrcX
+    jsr     bossLightSwitches   ; the first switch aqua, the other gray
     ldx     #BOSS_FRIEND_X      ; the caged friend, standing still for now
     ldy     #BOSS_FRIEND_Y
     lda     #BOSS_FRIEND_COLOR
@@ -4681,6 +4737,10 @@ gone:
     bne     :+
     jmp     bossSink            ; tail call
 :
+    cmp     #BOSS_PHASE_HURT
+    bne     :+
+    jmp     bossHurtStep        ; tail call
+:
     cmp     #BOSS_PHASE_SONG
     bne     cheer
     lda     #TUNE_TITLE         ; sunk and waited: the happy title tune
@@ -4694,20 +4754,44 @@ cheer:
     rts
 .endproc
 
-; EVT_SWITCH (X = switch): lock the controls for the outro, open the cage
-; and the way out (medium blue -> background in the two rectangles),
-; remove the drips,
-; respawn where the player is now, the friend lands; once the switch
-; sound is over the boss sinks. Only once: the switch stays, so later
-; presses (bossPhase past the intro) are ignored
+; EVT_SWITCH (X = switch): only the lit switch (bossSwitchOrder) counts,
+; and only between the intro and the outro (not while his face flashes).
+; It flashes, makes where the player is the respawn point, lights the
+; next switch and hurts him (bossHurtStep). The last press also locks the
+; controls for the outro, opens the cage and the way out (medium blue ->
+; background in the two rectangles), removes the drips, the friend lands;
+; he sinks once the hurt flash is over
 .proc   bossSwitch
     lda     bossPhase
     cmp     #BOSS_PHASE_INTRO
     beq     :+
-    rts                         ; already pressed (no flash)
+    rts                         ; flashing or outro: ignored
 :
-    jsr     pressSwitch         ; flash (SND_SWITCH below replaces the click)
-    lda     #BOSS_CAGE_X
+    lda     objX,x
+    ldy     bossPresses
+    cmp     bossSwitchOrder,y
+    beq     :+
+    rts                         ; not the lit switch (no flash)
+:
+    jsr     pressSwitch         ; flash (the bubble below replaces the click)
+    lda     playerXHi           ; respawn here from now on
+    sta     playerStartX
+    lda     playerYHi
+    sta     playerStartY
+    inc     bossPresses
+    jsr     bossLightSwitches
+    lda     #BOSS_PHASE_HURT    ; ouch: hurt from now on (his face goes
+    sta     bossPhase           ;   back to normal with bossFace), 2 rows
+    lda     #BOSS_HURT_SWAPS    ;   lower, bubbling
+    sta     bossHurtSteps
+    lda     #BOSS_HURT_SRC_X
+    sta     bossSrcX
+    jsr     bossLower
+    lda     bossPresses
+    cmp     #BOSS_PRESSES
+    bcc     timer
+
+    lda     #BOSS_CAGE_X        ; the last press: outro
     sta     swapX
     lda     #BOSS_CAGE_Y
     sta     swapY
@@ -4732,23 +4816,105 @@ cheer:
     jsr     lockInput
     lda     #OBJ_DRIP           ; no more drips: an easy way back
     jsr     removeObjects
-    lda     #SND_SWITCH
+    lda     #SND_SWITCH         ; (replaces the bubble)
     jsr     playSound
-    lda     playerXHi           ; respawn here from now on
-    sta     playerStartX
-    lda     playerYHi
-    sta     playerStartY
     ldx     #BOSS_FRIEND        ; the friend stops and lands
     lda     #FRIEND_STAND
     sta     friendState,x
     lda     friendBaseY,x
     sta     actorY,x
-    lda     #BOSS_PHASE_SINK    ; BOSS_TIMER now sinks him
-    sta     bossPhase
-    lda     #BOSS_SINK_DELAY
+timer:
+    lda     #BOSS_HURT_TICKS
     ldx     #BOSS_TIMER
     ldy     #0
     jmp     startTimer          ; tail call
+.endproc
+
+; The switch (objX) each press needs: right, left, right
+bossSwitchOrder:    .byte   36, 1, 36
+.assert * - bossSwitchOrder = BOSS_PRESSES, error, "bossSwitchOrder length"
+
+; Color the switches: the one to press next aqua, the other(s) gray (all
+; gray once beaten)
+.proc   bossLightSwitches
+    ldx     objCount
+    beq     done
+    dex
+loop:
+    lda     objType,x
+    cmp     #OBJ_SWITCH
+    bne     next
+    ldy     bossPresses
+    cpy     #BOSS_PRESSES
+    bcs     off                 ; beaten
+    lda     objX,x
+    cmp     bossSwitchOrder,y
+    bne     off
+    jsr     switchOn            ; (preserves X)
+    jmp     next
+off:
+    jsr     switchOff
+next:
+    dex
+    bpl     loop
+done:
+    rts
+.endproc
+
+; BOSS_PHASE_HURT: the next face change; after the last one (hurt) back
+; to normal, or after the last press: sink
+.proc   bossHurtStep
+    dec     bossHurtSteps
+    beq     over
+    lda     bossHurtSteps       ; odd: hurt, even: normal
+    lsr
+    lda     #BOSS_SRC_X
+    bcc     :+
+    lda     #BOSS_HURT_SRC_X
+:
+    jsr     bossFace
+    lda     #BOSS_HURT_TICKS
+    bne     timer               ; always
+over:
+    lda     bossPresses
+    cmp     #BOSS_PRESSES
+    bcs     sink
+    lda     #BOSS_PHASE_INTRO   ; back to normal, the next switch is lit
+    sta     bossPhase
+    lda     #BOSS_SRC_X
+    jmp     bossFace            ; tail call
+sink:
+    lda     #BOSS_PHASE_SINK    ; beaten: sink (still hurt)
+    sta     bossPhase
+    lda     #BOSS_RISE_TICKS
+timer:
+    ldx     #BOSS_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+.endproc
+
+; Show the face of the copy at column A (BOSS_SRC_X or BOSS_HURT_SRC_X),
+; where he is now (2 rows lower for each byte row he has sunk)
+.proc   bossFace
+    clc
+    adc     #BOSS_FACE_X - BOSS_X
+    sta     areaSrcX
+    lda     #BOSS_FACE_X
+    sta     areaDstX
+    lda     #BOSS_FACE_Y
+    sta     areaSrcY
+    lda     #BOSS_BYTE_ROWS     ; + 2 x byte rows sunk
+    sec
+    sbc     bossRiseStep
+    asl
+    clc
+    adc     #BOSS_FACE_Y
+    sta     areaDstY
+    lda     #BOSS_FACE_W
+    sta     areaW
+    lda     #BOSS_FACE_H
+    sta     areaH
+    jmp     copyArea            ; tail call
 .endproc
 
 ; Copy areaH rows of the boss copy from row A to the bottom of his area
@@ -4759,7 +4925,7 @@ cheer:
     sec
     sbc     areaH
     sta     areaDstY
-    lda     #BOSS_SRC_X
+    lda     bossSrcX            ; normal or hurt copy
     sta     areaSrcX
     lda     #BOSS_X
     sta     areaDstX
@@ -4781,18 +4947,10 @@ cheer:
     rts
 .endproc
 
-; BOSS_TIMER after the switch: sink one step: bossRiseStep byte rows
-; left, plus the blank row above the copy to erase the row he left. When
-; he's gone: BOSS_OUTRO_DELAY, then the title tune (BOSS_PHASE_SONG)
+; BOSS_TIMER after the last press: sink one step (bossLower). When he's
+; gone: BOSS_OUTRO_DELAY, then the title tune (BOSS_PHASE_SONG)
 .proc   bossSink
-    dec     bossRiseStep
-    lda     bossRiseStep        ; rows left + the blank one
-    clc
-    adc     #1
-    asl
-    sta     areaH
-    lda     #BOSS_TOP-2         ; from the blank row above his head
-    jsr     bossShow
+    jsr     bossLower
     lda     #BOSS_RISE_TICKS
     ldy     bossRiseStep
     bne     timer
@@ -4803,6 +4961,20 @@ timer:
     ldx     #BOSS_TIMER
     ldy     #0
     jmp     startTimer          ; tail call
+.endproc
+
+; Lower him a byte row (2 rows) into the ooze, bubbling: bossRiseStep
+; byte rows of the copy (bossSrcX) left, plus the blank row above it to
+; erase the row he left. Each press, and each step of the final sink
+.proc   bossLower
+    dec     bossRiseStep
+    lda     bossRiseStep        ; rows left + the blank one
+    clc
+    adc     #1
+    asl
+    sta     areaH
+    lda     #BOSS_TOP-2         ; from the blank row above his head
+    jmp     bossShow            ; tail call
 .endproc
 
 ; BOSS_TIMER: rise one more step: the top bossRiseStep byte rows of the
@@ -4947,8 +5119,20 @@ notStart:
     jmp     blueScriptStep      ; tail call
 :
     cpx     #BLUE_TICK_TIMER
-    bne     ghosts              ; (0 tune, 1 ghost: A = EVT_TIMER)
+    bne     :+
     jmp     blueTick            ; tail call
+:
+    cpx     #GHOST_TIMER
+    bne     ghosts              ; (0 tune: A = EVT_TIMER)
+    jsr     ghostEvents         ; the switch's cooldown
+    lda     bluePhase           ; beaten: the switch stays gray (ghostEvents
+    cmp     #BLUE_PHASE_OUTRO   ;   turns it on when it re-arms)
+    bcc     :+
+    ldy     ghostFirst
+    ldx     ghostObj,y
+    jmp     switchOff           ; tail call
+:
+    rts
 notTimer:
     cmp     #EVT_SWITCH
     bne     notSwitch
@@ -5248,6 +5432,10 @@ done:
     lda     #0
     sta     blueHit
     lda     bluePhase
+    cmp     #BLUE_PHASE_OUTRO
+    bcc     :+
+    rts                         ; beaten: the switch does nothing (gray)
+:
     cmp     #BLUE_PHASE_IDLE
     bcc     pass
     cmp     #BLUE_PHASE_HOP+1
@@ -5778,16 +5966,17 @@ GHOST_QUICK_TICKS   = 20        ;   of 20 ticks (2 extra clinks in it)
 ghostLevel:     .byte   8,      8,      9,      9,      9,      9,      10      ; levelId (build.bat --id)
 ghostSwitchX:   .byte   22,     71,     13,     116,    52,     32,     35      ; objX of the switch that starts it
 ghostSeconds:   .byte   8,      8,      8,      8,      8,      8,      8       ; time swapped (2..)
-ghostFrom:      .byte   $B,     $6,     $B,     $6,     $B,     $6,     $B      ; color while armed
-ghostTo:        .byte   $6,     $B,     $6,     $B,     $6,     $B,     $6      ; color while running
+ghostFrom:      .byte   $B,     $6,     $B,     $6,     $B,     $6,     0       ; color while armed
+ghostTo:        .byte   $6,     $B,     $6,     $B,     $6,     $B,     0       ; color while running
+                                                                                ; (from = to: timer only, no swap)
 ;   pink $B = open (the shadow color), medium blue $6 = solid (a solid
 ;   ledge, or a closed door)
-ghostRectX:     .byte   20,     15,     62,     62,     38,     73,     34      ; blue_2 ledge: columns 20..60, row 11
-ghostRectY:     .byte   11,     32,     12,     18,     37,     32,     7       ; blue_2 doors: columns 15..59, rows 32..40
-ghostRectW:     .byte   41,     45,     7,      7,      33,     1,      5       ; blue_3: ledges 62..68 rows 12, 18;
-ghostRectH:     .byte   1,      9,      1,      1,      1,      11,     1       ;   38..70 row 37; door column 73, rows 32..42
-                                                                                ; blue_boss: the switch's cooldown ledge,
-                                                                                ;   columns 34..38, row 7
+ghostRectX:     .byte   20,     15,     62,     62,     38,     73,     0       ; blue_2 ledge: columns 20..60, row 11
+ghostRectY:     .byte   11,     32,     12,     18,     37,     31,     0       ; blue_2 doors: columns 15..59, rows 32..40
+ghostRectW:     .byte   41,     45,     7,      7,      33,     1,      1       ; blue_3: ledges 62..68 rows 12, 18;
+ghostRectH:     .byte   1,      9,      1,      1,      1,      12,     1       ;   38..70 row 37; door column 73, rows 31..42
+                                                                                ; blue_boss: timer only, the switch's
+                                                                                ;   cooldown (gray while it runs)
 GHOST_COUNT = * - ghostRectH
 .assert ghostRectH - ghostRectW = GHOST_COUNT, error, "ghost tables differ in length"
 .assert ghostRectX - ghostTo = GHOST_COUNT, error, "ghost tables differ in length"
@@ -5869,8 +6058,12 @@ found:
     lda     ghostStepsLeft,y
     bne     done                ; already running: ignore the press
     sty     ghostIndex          ;   (no flash: shows it isn't armed)
-    ldx     ghostSwitchObj      ; flash + click (the clunk replaces it)
+    ldx     ghostSwitchObj      ; flash + click (the clunk replaces it),
+    txa                         ;   then off (gray) while it runs
+    sta     ghostObj,y
     jsr     pressSwitch
+    ldx     ghostSwitchObj
+    jsr     switchOff
     ldy     ghostIndex
     lda     ghostSeconds,y      ; timer steps: a second each, the last
     clc                         ;   one in quick steps
@@ -5900,7 +6093,10 @@ notSwitch:
     jsr     playSound
     jmp     ghostTimer          ; tail call
 back:
-    ldy     ghostIndex          ; running -> armed color, re-armed
+    ldy     ghostIndex          ; running -> armed color, re-armed: the
+    ldx     ghostObj,y          ;   switch on again
+    jsr     switchOn
+    ldy     ghostIndex
     lda     ghostTo,y
     ldx     ghostFrom,y
     jmp     ghostSwap           ; tail call
@@ -5952,6 +6148,9 @@ noSwitch:
     brk
 
 haveSwitch:                     ; a pixel to swap in its rectangle?
+    lda     ghostFrom,y
+    cmp     ghostTo,y
+    beq     rowOk               ; timer only: no art to check
     lda     ghostRectY,y
     sta     ghostCheckY
     lda     ghostRectH,y
@@ -5996,11 +6195,14 @@ ghostCheckH:    .byte   0       ;   pixel rows left
 .endif
 
 ; Swap color A to color X in ghost ghostIndex's rectangle with a clunk
-; (pushing the player out if it closed on them), then, if steps are left,
-; start the next step
+; (pushing the player out if it closed on them; no swap for a timer-only
+; row, ghostFrom = ghostTo), then, if steps are left, start the next step
 .proc   ghostSwap
     pha
     ldy     ghostIndex
+    lda     ghostFrom,y         ; timer only (from = to): nothing to swap
+    cmp     ghostTo,y
+    beq     noSwap
     lda     ghostRectX,y
     sta     swapX
     lda     ghostRectY,y
@@ -6011,9 +6213,12 @@ ghostCheckH:    .byte   0       ;   pixel rows left
     sta     swapH
     pla
     jsr     swapColorRect
-    bcc     :+                  ; player not inside something solid
+    bcc     sound               ; player not inside something solid
     jsr     ghostPushOut        ; e.g. a door closed on them
-:
+    jmp     sound
+noSwap:
+    pla
+sound:
     lda     #SND_CLUNK
     jsr     playSound
     ldx     ghostIndex
@@ -6370,12 +6575,16 @@ ghostIndex:     .byte   0       ; ghostEvents: ghost row being handled
 ghostFirst:     .byte   0       ; ghostEvents: the level's first ghost row
 ghostLevelCount:.byte   0       ; ghostEvents: the level's number of ghosts (0 = none)
 ghostSwitchObj: .byte   0       ; ghostEvents: the switch object pressed
+ghostObj:       .res    GHOST_COUNT ; ghostEvents: per ghost row, its switch object
 switchPaint:    .byte   0       ; paintSwitch: color
 switchIndex:    .byte   0       ; paintSwitch: object
 switchRows:     .byte   0       ; paintSwitch: rows left
 switchCols:     .byte   0       ; paintSwitch: columns left in the row
 bossRiseStep:   .byte   0       ; boss1: byte rows of him showing
 bossPhase:      .byte   0       ; boss1: BOSS_PHASE_*
+bossPresses:    .byte   0       ; boss1: switch presses so far
+bossHurtSteps:  .byte   0       ; boss1: face changes left
+bossSrcX:       .byte   0       ; boss1: the copy he rises/sinks from
 bluePhase:      .byte   0       ; blueBossEvents: BLUE_PHASE_*
 bluePillars:    .byte   0       ;   pillars left
 bluePillarTicks:.byte   0       ;   ticks the explosion still shows (0 = none)
@@ -6511,6 +6720,7 @@ platTimer:      .byte   0       ; platform tick, PLAT_TICKS-1 .. 0 (moveObjects)
 OBJ_TABLE_SIZE  = 30            ; entries per obj* table (see imageConvert.py)
 .assert objX - objType = OBJ_TABLE_SIZE, error, "OBJ_TABLE_SIZE doesn't match the level data"
 objPhase:       .res    OBJ_TABLE_SIZE  ; tick the platform moves on
+objOnColor:     .res    OBJ_TABLE_SIZE  ; its color in the level (switchOn)
 objIndex:       .byte   0       ; object being processed
 platPixels:     .byte   0       ; pixels left to draw (drawObjRow)
 platColor:      .byte   0       ; color being drawn (drawObjRow)
