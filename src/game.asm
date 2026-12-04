@@ -83,6 +83,7 @@ loop:
     jsr     drawScreen1
     jsr     drawBulletWarnings
     jsr     drawActors
+    jsr     drawSprites
     jsr     drawPlayer
     jsr     drawDeathSpot
 .if ::DEBUG
@@ -98,6 +99,7 @@ loop:
     jsr     drawScreen2
     jsr     drawBulletWarnings
     jsr     drawActors
+    jsr     drawSprites
     jsr     drawPlayer
     jsr     drawDeathSpot
 .if ::DEBUG
@@ -1360,6 +1362,7 @@ DEATH_CRUSH         = 1         ; pushed with no room (platform, bullet)
 DEATH_DRIP          = 2         ; poison drip fell on the player
 DEATH_BULLET        = 3         ; spike colored bullet moved into the player
 DEATH_KEY           = 4         ; Return pressed (respawn, e.g. when stuck)
+DEATH_BOULDER       = 5         ; a boulder sprite touched the player
 
 SWITCH_TOP          = 0         ; EVT_SWITCH Y: stood, walked or landed on it
 SWITCH_BELOW        = 1         ; head bump from below
@@ -1597,6 +1600,11 @@ pos:
     beq     commit              ; same column, nothing to check
 
     tax
+    bit     playerVX
+    bpl     notLimit            ; moving right
+    cpx     playerMinX          ; left of the limit (a boss): like a wall
+    bcc     blocked
+notLimit:
     ldy     playerYHi
     jsr     playerIsSolid
     bcs     blocked
@@ -3079,6 +3087,7 @@ timers:
     sta     cameraMode          ; CAMERA_FOLLOW
     sta     friendCount         ; no friends
     sta     friendStopHops
+    sta     playerMinX          ; no left limit
     ldx     #REGION_COUNT-1     ; regions off
 regions:
     sta     regionOn,x
@@ -3090,6 +3099,12 @@ actors:
     sta     actorColor,x
     dex
     bpl     actors
+    lda     #SPRITE_HIDDEN      ; sprites hidden
+    ldx     #SPRITE_COUNT-1
+sprites:
+    sta     spriteY,x
+    dex
+    bpl     sprites
     jsr     unlockInput
 
     ldx     levelId             ; event handler (default if no entry)
@@ -3508,6 +3523,215 @@ next:
 .endproc
 
 ;-----------------------------------------------------------------------------
+; drawSprites
+;
+; Screen overlays bigger than a pixel (e.g. boulders): sprite i is the
+; spriteW x spriteH art at (spriteSrcX, spriteSrcY) in the background
+; (off screen on a locked level; source row and height even), drawn with
+; its top left at level column spriteX, row spriteY (any row: odd rows
+; shift the nibbles). levelBgColor pixels are transparent. Not solid, never
+; change the level (handlers check touches). spriteY = SPRITE_HIDDEN:
+; not drawn. Columns past the right screen edge are cut off; a sprite
+; whose left edge is off screen isn't drawn (no left clipping). Rows past
+; the bottom are cut off. Handlers move them; startLevel hides them.
+; ~45 cycles a byte (a 4x4 boulder ~600 cycles, ~1000 on an odd row).
+; Uses screenPtr0/1 and mapPtr0/1
+;-----------------------------------------------------------------------------
+
+SPRITE_COUNT        = 2
+SPRITE_HIDDEN       = $FF       ; spriteY of a sprite not drawn
+
+.proc   drawSprites
+
+    ldx     #SPRITE_COUNT-1
+loop:
+    lda     spriteY,x
+    cmp     #PLAYFIELD_HEIGHT
+    bcs     next                ; hidden
+    stx     spriteIndex
+    jsr     drawSprite
+    ldx     spriteIndex
+next:
+    dex
+    bpl     loop
+    rts
+
+.endproc
+
+; Draw sprite X (on the screen page being drawn)
+.proc   drawSprite
+
+    lda     spriteX,x           ; screen column
+    sec
+    sbc     scrollOffset
+    and     #LEVEL_WIDTH-1
+    cmp     #40
+    bcc     :+
+    rts                         ; left edge off screen
+:
+    sta     spriteCol
+    lda     #40                 ; columns: spriteW, cut at the right edge
+    sec
+    sbc     spriteCol
+    cmp     spriteW,x
+    bcc     :+
+    lda     spriteW,x
+:
+    sta     spriteCols
+    lda     spriteY,x
+    sta     spriteRow
+    lda     spriteSrcX,x
+    sta     spriteSrcCol
+    lda     spriteSrcY,x
+    sta     spriteSrcRow
+    lda     spriteH,x
+    lsr
+    sta     spriteRows          ; source byte rows
+    lda     levelBgColor        ; transparent as the top / bottom nibble
+    sta     spriteBgTop
+    asl
+    asl
+    asl
+    asl
+    sta     spriteBgBottom
+
+rowLoop:
+    ldy     spriteSrcRow        ; source byte row -> mapPtr
+    jsr     setMapPtr
+    lda     mapPtr0
+    clc
+    adc     spriteSrcCol
+    sta     mapPtr0
+    lda     spriteRow
+    lsr                         ; A = text row, carry = odd row
+    bcs     odd
+    jsr     spriteLine          ; even: one screen byte per source byte
+    bcs     nextRow
+    jsr     spriteEven
+    jmp     nextRow
+odd:                            ; odd: the top pixels go to the bottom of
+    jsr     spriteLine          ;   this text row...
+    bcs     :+
+    jsr     spriteOddTop
+:
+    lda     spriteRow           ; ...the bottom pixels to the top of the next
+    lsr
+    clc
+    adc     #1
+    jsr     spriteLine
+    bcs     nextRow
+    jsr     spriteOddBottom
+nextRow:
+    inc     spriteSrcRow        ; next byte row = 2 pixel rows
+    inc     spriteSrcRow
+    inc     spriteRow
+    inc     spriteRow
+    dec     spriteRows
+    bne     rowLoop
+    rts
+
+.endproc
+
+; drawSprite rows: source bytes at mapPtr, screen bytes at screenPtr,
+; spriteCols of them. Even row: both nibbles in place
+.proc   spriteEven
+    ldy     spriteCols
+    dey
+loop:
+    lda     (mapPtr0),y
+    sta     spriteByte
+    and     #$0F                ; top pixel
+    cmp     spriteBgTop
+    beq     bottom
+    sta     spriteNibble
+    lda     (screenPtr0),y
+    and     #$F0
+    ora     spriteNibble
+    sta     (screenPtr0),y
+bottom:
+    lda     spriteByte          ; bottom pixel
+    and     #$F0
+    cmp     spriteBgBottom
+    beq     next
+    sta     spriteNibble
+    lda     (screenPtr0),y
+    and     #$0F
+    ora     spriteNibble
+    sta     (screenPtr0),y
+next:
+    dey
+    bpl     loop
+    rts
+.endproc
+
+; Odd row, first text row: the source's top pixels as bottom pixels
+.proc   spriteOddTop
+    ldy     spriteCols
+    dey
+loop:
+    lda     (mapPtr0),y
+    and     #$0F
+    cmp     spriteBgTop
+    beq     next
+    asl
+    asl
+    asl
+    asl
+    sta     spriteNibble
+    lda     (screenPtr0),y
+    and     #$0F
+    ora     spriteNibble
+    sta     (screenPtr0),y
+next:
+    dey
+    bpl     loop
+    rts
+.endproc
+
+; Odd row, next text row: the source's bottom pixels as top pixels
+.proc   spriteOddBottom
+    ldy     spriteCols
+    dey
+loop:
+    lda     (mapPtr0),y
+    and     #$F0
+    cmp     spriteBgBottom
+    beq     next
+    lsr
+    lsr
+    lsr
+    lsr
+    sta     spriteNibble
+    lda     (screenPtr0),y
+    and     #$F0
+    ora     spriteNibble
+    sta     (screenPtr0),y
+next:
+    dey
+    bpl     loop
+    rts
+.endproc
+
+; screenPtr = text row A on the page being drawn, at column spriteCol.
+; Carry set (nothing set) if the row is below the screen. Clobbers X
+.proc   spriteLine
+    cmp     #24
+    bcs     done
+    tax
+    lda     lineOffset,x        ; (offset + column < $100: no carry)
+    clc
+    adc     spriteCol
+    sta     screenPtr0
+    lda     linePage,x
+    clc
+    adc     screenPage
+    sta     screenPtr1
+    clc
+done:
+    rts
+.endproc
+
+;-----------------------------------------------------------------------------
 ; Regions
 ;
 ; setRegion: watch region slot X (0..REGION_COUNT-1) using the rectangle
@@ -3716,6 +3940,86 @@ byteLoop:
     inc     areaDstY
     dec     rectRows
     bne     rowLoop
+    rts
+
+.endproc
+
+;-----------------------------------------------------------------------------
+; shiftAreaDown
+;
+; Move the background rectangle areaW columns x areaH pixel rows at
+; (areaDstX, areaDstY) down 2 rows (a byte row): its bottom 2 rows are
+; lost, its top 2 become levelBgColor (e.g. a boss sinking into lava).
+; Row and height even (whole bytes), areaH >= 2, no wrap past column 127.
+; ~16 cycles a byte. Uses screenPtr0/1 (source) and mapPtr0/1
+; Clobbers A, Y
+;-----------------------------------------------------------------------------
+
+.proc   shiftAreaDown
+
+    lda     areaH
+    lsr
+    sta     rectRows
+    dec     rectRows            ; byte rows to move down
+    lda     areaDstY            ; start at the bottom byte row
+    clc
+    adc     areaH
+    sec
+    sbc     #2
+    sta     shiftRow
+    lda     rectRows
+    beq     clear
+rowLoop:
+    lda     shiftRow            ; source: the byte row above -> screenPtr
+    sec
+    sbc     #2
+    tay
+    jsr     setMapPtr
+    lda     mapPtr0
+    clc
+    adc     areaDstX
+    sta     screenPtr0
+    lda     mapPtr1
+    sta     screenPtr1
+    ldy     shiftRow            ; destination -> mapPtr
+    jsr     setMapPtr
+    lda     mapPtr0
+    clc
+    adc     areaDstX
+    sta     mapPtr0
+
+    ldy     areaW
+    dey
+byteLoop:
+    lda     (screenPtr0),y
+    sta     (mapPtr0),y
+    dey
+    bpl     byteLoop
+
+    dec     shiftRow            ; up a byte row
+    dec     shiftRow
+    dec     rectRows
+    bne     rowLoop
+
+clear:                          ; top byte row (shiftRow = areaDstY now)
+    ldy     shiftRow
+    jsr     setMapPtr
+    lda     mapPtr0
+    clc
+    adc     areaDstX
+    sta     mapPtr0
+    lda     levelBgColor        ; both pixels the background color
+    asl
+    asl
+    asl
+    asl
+    ora     levelBgColor
+    ldy     areaW
+    dey
+fill:
+    sta     (mapPtr0),y
+    dey
+    bpl     fill
     rts
 
 .endproc
@@ -4347,7 +4651,8 @@ default:
 
 ; BOSS_FRIEND_TIMER: move the friend until he is gone (ran off: plug the
 ; hole in the right wall he left by, so the player can't follow him off
-; screen, and the outro is over: unlock the controls)
+; screen, and the outro is over: the green world is beaten, unlock the
+; controls)
 .proc   bossFriendStep
     jsr     updateFriends
     beq     gone
@@ -4356,6 +4661,9 @@ default:
     ldy     #0
     jmp     startTimer          ; tail call
 gone:
+    lda     bossesDefeated      ; beaten: the warp's green hole fills in
+    ora     #DEFEATED_GREEN
+    sta     bossesDefeated
     ldx     #BOSS_PLUG_X
     ldy     #BOSS_PLUG_Y
     lda     #BOSS_PLUG_COLOR
@@ -4399,9 +4707,6 @@ cheer:
     rts                         ; already pressed (no flash)
 :
     jsr     pressSwitch         ; flash (SND_SWITCH below replaces the click)
-    lda     bossesDefeated      ; beaten: the warp's green hole fills in
-    ora     #DEFEATED_GREEN
-    sta     bossesDefeated
     lda     #BOSS_CAGE_X
     sta     swapX
     lda     #BOSS_CAGE_Y
@@ -4461,7 +4766,12 @@ cheer:
     lda     #BOSS_WIDTH
     sta     areaW
     jsr     copyArea
-    lda     #SND_BUBBLE         ; blub, at a random pitch
+    jmp     playBubble          ; tail call
+.endproc
+
+; A bubble (SND_BUBBLE at a random pitch): sinking or rising bosses
+.proc   playBubble
+    lda     #SND_BUBBLE
     jsr     playSound
     jsr     random
     and     #BUBBLE_RANDOM
@@ -4525,6 +4835,747 @@ timer:
     ldy     #0
     jmp     startTimer          ; tail call
 
+.endproc
+
+;-----------------------------------------------------------------------------
+; blueBossEvents
+;
+; Event handler for level_blue_boss: the cyclops on the bricks over the
+; lava, held up by 3 pillars (columns 3..8, 12..17, 20..25, rows 34..41).
+; Off screen art (locked screen 0..39): his arm-up frame (holding a rock)
+; at columns 41..63 and his straight-arms frame at 79..101, rows 8..31
+; (both copied to columns 1..23; rows 6..7 and 32..33 of the copies are
+; blank, so a copy 2 rows taller erases above or below him), the boulder
+; at (41,38) 4x4, the explosion at 72..77 rows 34..41, blank at 64..69.
+;   Intro (controls locked): Nibble falls from the start onto the bricks;
+;     once he has landed and BLUE_DROP_DELAY, the boss drops in from row
+;     2 (2 rows a step) onto the bricks with a thunk that bumps Nibble a
+;     column right (like his hops later); BLUE_SONG_DELAY, TUNE_BOSS; its
+;     end unlocks. His friend hops in the cage all along.
+;   Fight: Nibble can't go left of BLUE_LEFT_LIMIT (playerMinX). The boss
+;     waits a random time, then either throws (arm up with the rock for
+;     BLUE_ARM_TICKS, then the rock flies as a boulder sprite aimed at
+;     Nibble: throwBoulder) or hops 2 rows up and back down with a thunk
+;     that pushes Nibble a column right if he's on the bricks (maybe off
+;     them, into the lava).
+;   The switch has a ghost row (its cooldown: a pink ledge under it turns
+;     solid for 8 s); a press while it's armed blows up a pillar: the
+;     ones left take the next one's (more damaged) art, the explosion
+;     goes on the rightmost, BLUE_EXPLODE_TICKS later it's gone.
+;   Outro, after the last pillar (controls locked, no boulders; Nibble,
+;     falling down the crumbling ledges, lands on the floor above the
+;     cage): the bricks and the boss sink a byte
+;     row a step, bubbling, above row 42 (shiftAreaDown); then the medium
+;     blue goes (the cage opens, the way out at column 1 opens), the title tune, the friend cheers and runs off
+;     through the cage's right wall, which is plugged; the blue world is
+;     beaten (DEFEATED_BLUE); unlock. Falling off (column 1) ends the level.
+; Timers: 0 tune, 1 the switch's ghost, 2 the script (bluePhase),
+; 4 every tick (friend steps, the explosion, boulders: blueTick).
+;-----------------------------------------------------------------------------
+
+BLUE_SCRIPT_TIMER   = 2
+BLUE_TICK_TIMER     = 4
+BLUE_PHASE_WAIT     = 0         ; bluePhase: intro, Nibble falling
+BLUE_PHASE_DROP     = 1         ;   the boss dropping in
+BLUE_PHASE_LANDED   = 2         ;   landed: pause, then TUNE_BOSS (its end
+                                ;     unlocks)
+BLUE_PHASE_IDLE     = 3         ;   fight: waiting to act
+BLUE_PHASE_THROW    = 4         ;   fight: arm up, about to throw
+BLUE_PHASE_HOP      = 5         ;   fight: up, about to land
+BLUE_PHASE_OUTRO    = 6         ;   last pillar exploding
+BLUE_PHASE_SINK     = 7         ;   sinking
+BLUE_PHASE_SONG     = 8         ;   sunk: pause, then the title tune
+BLUE_PHASE_CHEER    = 9         ;   tune over: pause, friend cheers, runs
+BLUE_PHASE_DONE     = 10        ;   friend gone, controls back
+
+BLUE_FRIEND         = 0         ; friend index
+BLUE_FRIEND_X       = 34        ; in the cage, standing row
+BLUE_FRIEND_Y       = 39
+BLUE_FRIEND_COLOR   = FRIEND_BLUE_WORLD
+BLUE_PLUG_X         = 39        ; the cage's right wall pixel he runs out
+BLUE_PLUG_Y         = 39        ;   through (medium blue), plugged once
+BLUE_WALL_COLOR     = $2        ;   he's gone (dark blue)
+
+BLUE_BOSS_X         = 1         ; frames: columns 1..23 on screen
+BLUE_BOSS_W         = 23
+BLUE_ARM_SRC_X      = 41        ; arm up, rock in hand
+BLUE_STRAIGHT_SRC_X = 79        ; straight arms
+BLUE_BOSS_TOP       = 8         ; his top row standing (and in the copies)
+BLUE_BOSS_H         = 26        ; 24 rows + 2 blank ones (erase)
+BLUE_LEFT_LIMIT     = 22        ; leftmost column for Nibble while he's
+                                ;   alive (under his right arm, beside
+                                ;   his right foot at 21)
+BLUE_BRICK_ROW      = 31        ; standing on the bricks...
+BLUE_BRICK_RIGHT    = 25        ;   up to this column: pushed by a hop
+
+BLUE_DROP_DELAY     = 30        ; ticks from Nibble landing to the drop
+BLUE_DROP_TICKS     = 3         ; ticks per drop step
+BLUE_DROP_STEPS     = 4
+BLUE_SONG_DELAY     = 30        ; ticks from the thunk to TUNE_BOSS
+BLUE_IDLE_MIN       = 40        ; ticks between actions: MIN +
+BLUE_IDLE_RANDOM    = $3F       ;   (random & RANDOM)
+BLUE_HOP_CHANCE     = 3         ; hops if (random & CHANCE) = 0 (1 in 4)
+BLUE_ARM_TICKS      = 60        ; holding the rock up (1 s)
+BLUE_HOP_TICKS      = 10        ; up in a hop
+
+BLUE_PILLAR_Y       = 34        ; pillars: rows 34..41 (8), 6 columns
+BLUE_PILLAR_W       = 6
+BLUE_PILLAR_H       = 8
+BLUE_EXPLODE_SRC_X  = 72        ; explosion art, pillar sized
+BLUE_BLANK_SRC_X    = 64        ; blank, pillar sized (erases one)
+BLUE_EXPLODE_TICKS  = 20
+
+BLUE_SINK_X         = 1         ; sinking: columns 1..25 (bricks 3..25),
+BLUE_SINK_W         = 25        ;   rows 6..41 (6: he may be mid hop);
+BLUE_SINK_Y         = 6         ;   row 42 stays
+BLUE_SINK_H         = 36
+BLUE_SINK_STEPS     = BLUE_SINK_H / 2   ; until all of it is gone
+BLUE_SINK_TICKS     = 6
+BLUE_OUTRO_DELAY    = 60        ; ticks sunk -> tune, tune -> cheer
+
+
+.proc   blueBossEvents
+
+    cmp     #EVT_LEVEL_START
+    bne     notStart
+    jmp     blueStart           ; tail call
+notStart:
+    cmp     #EVT_TIMER
+    bne     notTimer
+    cpx     #BLUE_SCRIPT_TIMER
+    bne     :+
+    jmp     blueScriptStep      ; tail call
+:
+    cpx     #BLUE_TICK_TIMER
+    bne     ghosts              ; (0 tune, 1 ghost: A = EVT_TIMER)
+    jmp     blueTick            ; tail call
+notTimer:
+    cmp     #EVT_SWITCH
+    bne     notSwitch
+    jmp     blueSwitch          ; tail call
+notSwitch:
+    cmp     #EVT_TUNE_END
+    bne     notTuneEnd
+    cpx     #TUNE_BOSS
+    bne     :+
+    jsr     unlockInput         ; intro song over: fight
+    jmp     blueIdle            ; tail call
+:
+    cpx     #TUNE_TITLE
+    bne     ghosts
+    lda     #BLUE_PHASE_CHEER   ; outro tune over: pause, then cheer
+    sta     bluePhase
+    lda     #BLUE_OUTRO_DELAY
+    jmp     blueScriptTimer     ; tail call
+notTuneEnd:
+ghosts:
+    jmp     ghostEvents         ; tail call (the switch's ghost; the rest
+                                ;   goes on to the default)
+.endproc
+
+; EVT_LEVEL_START: lock, the friend hops, wait for Nibble to land, start
+; the switch's ghost
+.proc   blueStart
+    jsr     lockInput
+    lda     #BLUE_LEFT_LIMIT
+    sta     playerMinX
+    lda     #3
+    sta     bluePillars
+    lda     #0
+    sta     bluePillarTicks
+    sta     bluePhase           ; BLUE_PHASE_WAIT
+    lda     #FRIEND_TICKS
+    sta     blueFriendWait
+    ldx     #BLUE_FRIEND_X      ; the caged friend, hopping
+    ldy     #BLUE_FRIEND_Y
+    lda     #BLUE_FRIEND_COLOR
+    jsr     addFriend
+    lda     #1                  ; every tick
+    ldx     #BLUE_TICK_TIMER
+    ldy     #0
+    jsr     startTimer
+    lda     #1
+    jsr     blueScriptTimer     ; wait for the landing
+    lda     #EVT_LEVEL_START
+    ldx     levelId
+    jmp     ghostEvents         ; tail call
+.endproc
+
+; Start the script timer: A ticks
+.proc   blueScriptTimer
+    ldx     #BLUE_SCRIPT_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+.endproc
+
+; Draw a boss frame: source column A, BLUE_BOSS_H rows from source row X
+; to row Y (columns 1..23)
+.proc   blueBossDraw
+    sta     areaSrcX
+    stx     areaSrcY
+    sty     areaDstY
+    lda     #BLUE_BOSS_X
+    sta     areaDstX
+    lda     #BLUE_BOSS_W
+    sta     areaW
+    lda     #BLUE_BOSS_H
+    sta     areaH
+    jmp     copyArea            ; tail call
+.endproc
+
+; The boss standing, straight arms (erasing the 2 rows above him)
+.proc   blueStand
+    lda     #BLUE_STRAIGHT_SRC_X
+    ldx     #BLUE_BOSS_TOP-2
+    ldy     #BLUE_BOSS_TOP-2
+    jmp     blueBossDraw        ; tail call
+.endproc
+
+; Back to BLUE_PHASE_IDLE for a random time
+.proc   blueIdle
+    lda     #BLUE_PHASE_IDLE
+    sta     bluePhase
+    jsr     random
+    and     #BLUE_IDLE_RANDOM
+    clc
+    adc     #BLUE_IDLE_MIN
+    jmp     blueScriptTimer     ; tail call
+.endproc
+
+; Drop steps: source row, destination row of the frame (his top at 2, 4,
+; 6, 8; the first copy starts at his top, the others erase above him)
+blueDropSrc:    .byte   8, 6, 6, 6
+blueDropDst:    .byte   2, 2, 4, 6
+.assert * - blueDropDst = BLUE_DROP_STEPS, error, "blueDropDst length"
+
+; BLUE_SCRIPT_TIMER: the next step of bluePhase
+.proc   blueScriptStep
+
+    lda     bluePhase
+    bne     notWait
+    bit     playerFlags         ; intro: Nibble landed yet?
+    bmi     landed
+    lda     #1
+    jmp     blueScriptTimer     ; tail call: look again next tick
+landed:
+    lda     #BLUE_PHASE_DROP
+    sta     bluePhase
+    lda     #0
+    sta     blueStep
+    lda     #BLUE_DROP_DELAY
+    jmp     blueScriptTimer     ; tail call
+
+notWait:
+    cmp     #BLUE_PHASE_DROP
+    bne     notDrop
+    ldx     blueStep
+    lda     blueDropDst,x
+    tay
+    lda     blueDropSrc,x
+    tax
+    lda     #BLUE_STRAIGHT_SRC_X
+    jsr     blueBossDraw
+    inc     blueStep
+    lda     blueStep
+    cmp     #BLUE_DROP_STEPS
+    bcs     dropped
+    lda     #BLUE_DROP_TICKS
+    jmp     blueScriptTimer     ; tail call
+dropped:
+    lda     #SND_BUMP           ; thunk: Nibble bumped a column right
+    jsr     playSound           ;   (what his hops do later)
+    jsr     bluePushPlayer
+    lda     #BLUE_PHASE_LANDED
+    sta     bluePhase
+    lda     #BLUE_SONG_DELAY
+    jmp     blueScriptTimer     ; tail call
+
+notDrop:
+    cmp     #BLUE_PHASE_LANDED
+    bne     notDropped
+    lda     #TUNE_BOSS          ; his song (unlocks when it ends)
+    jmp     playTune            ; tail call
+
+notDropped:
+    cmp     #BLUE_PHASE_IDLE
+    bne     notIdle
+    jsr     random
+    and     #BLUE_HOP_CHANCE
+    bne     throw
+    lda     #SND_JUMP           ; hop: 2 rows up (erasing the 2 below)
+    jsr     playSound
+    lda     #BLUE_STRAIGHT_SRC_X
+    ldx     #BLUE_BOSS_TOP
+    ldy     #BLUE_BOSS_TOP-2
+    jsr     blueBossDraw
+    lda     #BLUE_PHASE_HOP
+    sta     bluePhase
+    lda     #BLUE_HOP_TICKS
+    jmp     blueScriptTimer     ; tail call
+throw:
+    lda     #BLUE_ARM_SRC_X     ; arm up with the rock
+    ldx     #BLUE_BOSS_TOP-2
+    ldy     #BLUE_BOSS_TOP-2
+    jsr     blueBossDraw
+    lda     #BLUE_PHASE_THROW
+    sta     bluePhase
+    lda     #BLUE_ARM_TICKS
+    jmp     blueScriptTimer     ; tail call
+
+notIdle:
+    cmp     #BLUE_PHASE_THROW
+    bne     notThrow
+    jsr     blueStand           ; the rock leaves his hand...
+    jsr     throwBoulder        ; ...as a boulder
+    lda     #SND_PEW
+    jsr     playSound
+    jmp     blueIdle            ; tail call
+
+notThrow:
+    cmp     #BLUE_PHASE_HOP
+    bne     notHop
+    jsr     blueStand           ; landed: thunk, push
+    lda     #SND_BUMP
+    jsr     playSound
+    jsr     bluePushPlayer
+    jmp     blueIdle            ; tail call
+
+notHop:
+    cmp     #BLUE_PHASE_SINK
+    bne     notSink
+    jmp     blueSinkStep        ; tail call
+
+notSink:
+    cmp     #BLUE_PHASE_SONG
+    bne     notSong
+    lda     #TUNE_TITLE         ; sunk and waited: the happy title tune
+    jmp     playTune            ; tail call
+
+notSong:
+    cmp     #BLUE_PHASE_CHEER
+    bne     done
+    ldx     #BLUE_FRIEND        ; tune over and waited: cheer, run off
+    lda     #FRIEND_CHEER
+    sta     friendState,x
+    lda     #0
+    sta     friendHopPos,x
+done:
+    rts
+
+.endproc
+
+; The boss landed from a hop: Nibble standing on the bricks is pushed a
+; column right (if that's open; maybe off the bricks)
+.proc   bluePushPlayer
+    bit     playerActive
+    bpl     done
+    bit     playerFlags
+    bpl     done                ; in the air
+    lda     playerYHi
+    cmp     #BLUE_BRICK_ROW
+    bne     done
+    ldx     playerXHi
+    cpx     #BLUE_BRICK_RIGHT+1
+    bcs     done
+    inx
+    tay
+    jsr     isSolid
+    bcs     done
+    stx     playerXHi
+done:
+    rts
+.endproc
+
+; BLUE_TICK_TIMER, every tick: friend steps, the exploding pillar, boulders
+.proc   blueTick
+    lda     #1
+    ldx     #BLUE_TICK_TIMER
+    ldy     #0
+    jsr     startTimer
+    dec     blueFriendWait
+    bne     pillar
+    lda     #FRIEND_TICKS
+    sta     blueFriendWait
+    jsr     blueFriendStep
+pillar:
+    lda     bluePillarTicks
+    beq     boulders
+    dec     bluePillarTicks
+    bne     boulders
+    lda     #BLUE_BLANK_SRC_X   ; exploded: gone
+    ldx     bluePillars
+    jsr     bluePillarCopy
+    lda     bluePillars
+    bne     boulders
+    lda     #BLUE_PHASE_SINK    ; the last one: sink
+    sta     bluePhase
+    lda     #BLUE_SINK_STEPS
+    sta     blueStep
+    lda     #BLUE_SINK_TICKS
+    jsr     blueScriptTimer
+boulders:
+    jmp     moveBoulders        ; tail call
+.endproc
+
+; A friend step; once he has run off in the outro, the blue world is
+; beaten: plug his way out and give the controls back
+.proc   blueFriendStep
+    jsr     updateFriends
+    bne     done
+    lda     bluePhase
+    cmp     #BLUE_PHASE_CHEER
+    bne     done
+    lda     #BLUE_PHASE_DONE
+    sta     bluePhase
+    lda     bossesDefeated      ; beaten: the warp's blue hole fills in
+    ora     #DEFEATED_BLUE
+    sta     bossesDefeated
+    ldx     #BLUE_PLUG_X
+    ldy     #BLUE_PLUG_Y
+    lda     #BLUE_WALL_COLOR
+    jsr     setPixel
+    jmp     unlockInput         ; tail call
+done:
+    rts
+.endproc
+
+; EVT_SWITCH (X = switch): during the fight, if its ghost is armed (not
+; cooling down) and no pillar is exploding, blow up a pillar. The press
+; goes on to ghostEvents first (starting the cooldown, or ignored), so the
+; explosion's sound wins
+.proc   blueSwitch
+    stx     blueSwitchObj
+    lda     #0
+    sta     blueHit
+    lda     bluePhase
+    cmp     #BLUE_PHASE_IDLE
+    bcc     pass
+    cmp     #BLUE_PHASE_HOP+1
+    bcs     pass                ; not fighting
+    lda     bluePillarTicks
+    bne     pass                ; one is exploding
+    ldy     ghostFirst
+    lda     ghostStepsLeft,y
+    bne     pass                ; cooling down
+    dec     blueHit             ; ($FF) armed: a hit
+pass:
+    lda     #EVT_SWITCH
+    ldx     blueSwitchObj
+    jsr     ghostEvents
+    bit     blueHit
+    bmi     bluePillarHit       ; tail call
+    rts
+.endproc
+
+; Blow up a pillar: the ones left take the next one's (more damaged)
+; art, the rightmost one left shows the explosion (blueTick erases it).
+; The last one starts the outro: controls locked, script stopped,
+; boulders gone, the friend stands
+.proc   bluePillarHit
+    dec     bluePillars
+    ldx     #0
+damage:
+    cpx     bluePillars
+    bcs     explode
+    stx     bluePillarIndex
+    lda     bluePillarX+1,x
+    jsr     bluePillarCopy
+    ldx     bluePillarIndex
+    inx
+    bne     damage              ; always
+explode:
+    lda     #BLUE_EXPLODE_SRC_X
+    jsr     bluePillarCopy      ; (X = bluePillars)
+    lda     #SND_CRUMBLE
+    jsr     playSound
+    lda     #BLUE_EXPLODE_TICKS
+    sta     bluePillarTicks
+    lda     bluePillars
+    bne     done
+    jsr     lockInput           ; the last one: outro
+    lda     #0
+    tay
+    ldx     #BLUE_SCRIPT_TIMER
+    jsr     startTimer
+    lda     #SPRITE_HIDDEN
+    ldx     #SPRITE_COUNT-1
+:
+    sta     spriteY,x
+    dex
+    bpl     :-
+    ldx     #BLUE_FRIEND
+    lda     #FRIEND_STAND
+    sta     friendState,x
+    lda     friendBaseY,x
+    sta     actorY,x
+    lda     #BLUE_PHASE_OUTRO
+    sta     bluePhase
+done:
+    rts
+.endproc
+
+bluePillarX:    .byte   3, 12, 20       ; left columns, left to right
+
+; Copy the pillar sized art at column A (rows 34..41) onto pillar X
+.proc   bluePillarCopy
+    sta     areaSrcX
+    lda     bluePillarX,x
+    sta     areaDstX
+    lda     #BLUE_PILLAR_Y
+    sta     areaSrcY
+    sta     areaDstY
+    lda     #BLUE_PILLAR_W
+    sta     areaW
+    lda     #BLUE_PILLAR_H
+    sta     areaH
+    jmp     copyArea            ; tail call
+.endproc
+
+; BLUE_PHASE_SINK: the bricks and the boss down a byte row, bubbling;
+; once gone, the medium blue goes (cage, way out) and the outro goes on
+.proc   blueSinkStep
+    lda     #BLUE_SINK_X
+    sta     areaDstX
+    lda     #BLUE_SINK_Y
+    sta     areaDstY
+    lda     #BLUE_SINK_W
+    sta     areaW
+    lda     #BLUE_SINK_H
+    sta     areaH
+    jsr     shiftAreaDown
+    jsr     playBubble
+    dec     blueStep
+    beq     sunk
+    lda     #BLUE_SINK_TICKS
+    jmp     blueScriptTimer     ; tail call
+sunk:
+    lda     #0                  ; no more limit
+    sta     playerMinX
+    ldx     #0                  ; all the medium blue
+:
+    stx     blueSwapIndex
+    jsr     blueSwap
+    ldx     blueSwapIndex
+    inx
+    cpx     #BLUE_SWAP_COUNT
+    bcc     :-
+    lda     #SND_SWITCH
+    jsr     playSound
+    lda     #BLUE_PHASE_SONG
+    sta     bluePhase
+    lda     #BLUE_OUTRO_DELAY
+    jmp     blueScriptTimer     ; tail call
+.endproc
+
+; swapColorRect row X of the blueSwap tables
+.proc   blueSwap
+    lda     blueSwapX,x
+    sta     swapX
+    lda     blueSwapY,x
+    sta     swapY
+    lda     blueSwapW,x
+    sta     swapW
+    lda     blueSwapH,x
+    sta     swapH
+    lda     blueSwapFrom,x
+    pha
+    lda     blueSwapTo,x
+    tax
+    pla
+    jmp     swapColorRect       ; tail call
+.endproc
+
+;                       cage    way out
+blueSwapX:      .byte   31,     1       ; cage (31..39, rows 35..39, incl. the
+blueSwapY:      .byte   35,     42      ;   friend's way out along row 39 to
+blueSwapW:      .byte   9,      1       ;   39,39) -> black (its floor is dark
+blueSwapH:      .byte   5,      6       ;   blue); way out (column 1, rows
+blueSwapFrom:   .byte   $6,     $6      ;   42..47) -> black
+blueSwapTo:     .byte   $0,     $0
+BLUE_SWAP_COUNT = * - blueSwapTo
+.assert BLUE_SWAP_COUNT = blueSwapTo - blueSwapFrom, error, "blueSwap tables differ in length"
+
+;-----------------------------------------------------------------------------
+; Boulders
+;
+; Sprites thrown by the blue boss: from the rock in his raised hand
+; (BOULDER_START_X/Y) to the right, a column every BOULDER_STEP ticks, the
+; rows following the line to the player at the throw (8.8 slope), kept on
+; screen; smashed at BOULDER_END_X (just left of the right wall). Touching
+; one (a non background pixel of its art) kills the player.
+;-----------------------------------------------------------------------------
+
+BOULDER_SRC_X       = 41        ; art (off screen), 4x4
+BOULDER_SRC_Y       = 38
+BOULDER_W           = 4
+BOULDER_H           = 4
+BOULDER_START_X     = 1         ; = the rock in the arm-up frame
+BOULDER_START_Y     = 16
+BOULDER_END_X       = 35        ; last column (35..38; the wall is 39)
+BOULDER_STEP        = 3         ; ticks per column
+BOULDER_MAX_Y       = PLAYFIELD_HEIGHT - BOULDER_H
+
+; Throw a boulder (if a sprite is free) at the player: its middle (the
+; boulder's top left + 2, 2) heads for the player's pixel
+.proc   throwBoulder
+    ldx     #SPRITE_COUNT-1
+find:
+    lda     spriteY,x
+    cmp     #PLAYFIELD_HEIGHT
+    bcs     free
+    dex
+    bpl     find
+    rts                         ; none free
+free:
+    lda     #BOULDER_START_X
+    sta     spriteX,x
+    lda     #BOULDER_START_Y
+    sta     spriteY,x
+    lda     #BOULDER_SRC_X
+    sta     spriteSrcX,x
+    lda     #BOULDER_SRC_Y
+    sta     spriteSrcY,x
+    lda     #BOULDER_W
+    sta     spriteW,x
+    lda     #BOULDER_H
+    sta     spriteH,x
+    lda     #$80                ; half a row
+    sta     boulderYLo,x
+    lda     #BOULDER_STEP
+    sta     boulderWait,x
+
+    lda     playerXHi           ; columns to go (>= 4)
+    sec
+    sbc     #BOULDER_START_X+2
+    cmp     #4
+    bcs     :+
+    lda     #4
+:
+    sta     boulderDX
+    lda     playerYHi           ; rows to go (signed)
+    sec
+    sbc     #BOULDER_START_Y+2
+    sta     boulderDY
+    bpl     :+
+    eor     #$FF
+    clc
+    adc     #1
+:
+    cmp     boulderDX           ; |slope| < 1 (always, from his hand)
+    bcc     :+
+    lda     boulderDX
+    sbc     #1
+:
+    sta     divRemainder        ; slope = |rows| * 256 / columns
+    lda     #0
+    sta     divQuotient
+    ldy     #8
+divLoop:
+    asl     divQuotient
+    rol     divRemainder
+    lda     divRemainder
+    bcs     divSub              ; 9 bits: more than the divisor
+    cmp     boulderDX
+    bcc     divNext
+divSub:
+    sbc     boulderDX           ; (carry set)
+    sta     divRemainder
+    inc     divQuotient
+divNext:
+    dey
+    bne     divLoop
+
+    lda     divQuotient         ; signed 8.8: up is negative
+    ldy     #0
+    bit     boulderDY
+    bpl     store
+    eor     #$FF
+    clc
+    adc     #1
+    beq     store               ; (0 stays 0)
+    ldy     #$FF
+store:
+    sta     boulderVYLo,x
+    tya
+    sta     boulderVYHi,x
+    rts
+.endproc
+
+; Every tick: move the boulders, smash them at the end, check touches
+.proc   moveBoulders
+    ldx     #SPRITE_COUNT-1
+loop:
+    lda     spriteY,x
+    cmp     #PLAYFIELD_HEIGHT
+    bcs     next                ; not flying
+    dec     boulderWait,x
+    bne     touch
+    lda     #BOULDER_STEP
+    sta     boulderWait,x
+    lda     spriteX,x
+    cmp     #BOULDER_END_X
+    bcs     smash
+    inc     spriteX,x           ; a column right...
+    lda     boulderYLo,x        ; ...and along the slope
+    clc
+    adc     boulderVYLo,x
+    sta     boulderYLo,x
+    lda     spriteY,x
+    adc     boulderVYHi,x
+    bpl     :+
+    lda     #0                  ; kept on screen
+:
+    cmp     #BOULDER_MAX_Y+1
+    bcc     :+
+    lda     #BOULDER_MAX_Y
+:
+    sta     spriteY,x
+touch:
+    jsr     boulderTouch
+next:
+    dex
+    bpl     loop
+    rts
+smash:
+    lda     #SPRITE_HIDDEN
+    sta     spriteY,x
+    stx     boulderIndex
+    lda     #SND_CRACK
+    jsr     playSound
+    ldx     boulderIndex
+    jmp     next
+.endproc
+
+; Kill the player if boulder X's art covers their pixel. Preserves X
+.proc   boulderTouch
+    bit     playerActive
+    bpl     done
+    lda     playerXHi
+    sec
+    sbc     spriteX,x
+    cmp     spriteW,x
+    bcs     done                ; not in its columns
+    clc
+    adc     spriteSrcX,x
+    sta     boulderCol
+    lda     playerYHi
+    sec
+    sbc     spriteY,x
+    cmp     spriteH,x
+    bcs     done                ; not in its rows
+    clc
+    adc     spriteSrcY,x
+    tay
+    stx     boulderIndex
+    ldx     boulderCol
+    jsr     isSolid             ; that pixel of the art: not transparent?
+    ldx     boulderIndex
+    bcc     done
+    lda     #DEATH_BOULDER
+    jsr     killPlayer
+    ldx     boulderIndex
+done:
+    rts
 .endproc
 
 ;-----------------------------------------------------------------------------
@@ -4724,17 +5775,19 @@ GHOST_QUICK_TICKS   = 20        ;   of 20 ticks (2 extra clinks in it)
 
 ;                       blue_2          blue_3
 ;                       ledge   doors   top     middle  bottom  door
-ghostLevel:     .byte   8,      8,      9,      9,      9,      9       ; levelId (build.bat --id)
-ghostSwitchX:   .byte   22,     71,     13,     116,    52,     32      ; objX of the switch that starts it
-ghostSeconds:   .byte   8,      8,      8,      8,      8,      8       ; time swapped (2..)
-ghostFrom:      .byte   $B,     $6,     $B,     $6,     $B,     $6      ; color while armed
-ghostTo:        .byte   $6,     $B,     $6,     $B,     $6,     $B      ; color while running
+ghostLevel:     .byte   8,      8,      9,      9,      9,      9,      10      ; levelId (build.bat --id)
+ghostSwitchX:   .byte   22,     71,     13,     116,    52,     32,     35      ; objX of the switch that starts it
+ghostSeconds:   .byte   8,      8,      8,      8,      8,      8,      8       ; time swapped (2..)
+ghostFrom:      .byte   $B,     $6,     $B,     $6,     $B,     $6,     $B      ; color while armed
+ghostTo:        .byte   $6,     $B,     $6,     $B,     $6,     $B,     $6      ; color while running
 ;   pink $B = open (the shadow color), medium blue $6 = solid (a solid
 ;   ledge, or a closed door)
-ghostRectX:     .byte   20,     15,     62,     62,     38,     73      ; blue_2 ledge: columns 20..60, row 11
-ghostRectY:     .byte   11,     32,     12,     18,     37,     32      ; blue_2 doors: columns 15..59, rows 32..40
-ghostRectW:     .byte   41,     45,     7,      7,      33,     1       ; blue_3: ledges 62..68 rows 12, 18;
-ghostRectH:     .byte   1,      9,      1,      1,      1,      11      ;   38..70 row 37; door column 73, rows 32..42
+ghostRectX:     .byte   20,     15,     62,     62,     38,     73,     34      ; blue_2 ledge: columns 20..60, row 11
+ghostRectY:     .byte   11,     32,     12,     18,     37,     32,     7       ; blue_2 doors: columns 15..59, rows 32..40
+ghostRectW:     .byte   41,     45,     7,      7,      33,     1,      5       ; blue_3: ledges 62..68 rows 12, 18;
+ghostRectH:     .byte   1,      9,      1,      1,      1,      11,     1       ;   38..70 row 37; door column 73, rows 32..42
+                                                                                ; blue_boss: the switch's cooldown ledge,
+                                                                                ;   columns 34..38, row 7
 GHOST_COUNT = * - ghostRectH
 .assert ghostRectH - ghostRectW = GHOST_COUNT, error, "ghost tables differ in length"
 .assert ghostRectX - ghostTo = GHOST_COUNT, error, "ghost tables differ in length"
@@ -4974,13 +6027,21 @@ done:
 ; The player is inside something a ghost swap made solid (a door closed on
 ; them): push them one column right (the ghost levels keep it open right of
 ; every door; right, not left, so blue_2's last door can't be used to skip
-; to the exit). Crushed if that is solid too
+; to the exit), or else one row down (a ledge under a switch turning solid
+; as they bump it: blue_boss). Crushed if both are solid
 .proc   ghostPushOut
     ldx     playerXHi
     inx
     ldy     playerYHi
     jsr     isSolid             ; (wraps the column, keeps X and Y)
+    bcc     right
+    dex                         ; the player's column, a row down
+    iny
+    jsr     isSolid
     bcs     crush
+    sty     playerYHi
+    rts
+right:
     txa
     and     #LEVEL_WIDTH-1
     sta     playerXHi
@@ -5168,6 +6229,8 @@ playerHitSpike: .byte   0       ; non-zero if a spike was touched this tick
 playerStartX:   .byte   0       ; respawn column (level start or checkpoint)
 playerStartY:   .byte   0       ; respawn row
 playerActive:   .byte   $80     ; bit 7 set while alive and on the playfield
+playerMinX:     .byte   0       ; leftmost column the player may walk into
+                                ;   (0 = none; a boss; startLevel clears it)
 deathTicks:     .byte   0       ; ticks left frozen after a death (gameTick), 0 = playing
 bumpSideX:      .byte   0       ; cell walked into this tick (checkSwitch)
 bumpSideY:      .byte   $FF     ;   row, $FF = none
@@ -5313,6 +6376,43 @@ switchRows:     .byte   0       ; paintSwitch: rows left
 switchCols:     .byte   0       ; paintSwitch: columns left in the row
 bossRiseStep:   .byte   0       ; boss1: byte rows of him showing
 bossPhase:      .byte   0       ; boss1: BOSS_PHASE_*
+bluePhase:      .byte   0       ; blueBossEvents: BLUE_PHASE_*
+bluePillars:    .byte   0       ;   pillars left
+bluePillarTicks:.byte   0       ;   ticks the explosion still shows (0 = none)
+blueStep:       .byte   0       ;   drop step / sink steps left
+blueFriendWait: .byte   0       ;   ticks to the next friend step
+blueSwitchObj:  .byte   0       ;   the switch pressed
+blueHit:        .byte   0       ;   bit 7: the press blows up a pillar
+bluePillarIndex:.byte   0
+blueSwapIndex:  .byte   0
+spriteX:        .res    SPRITE_COUNT    ; drawSprites: level column (left)
+spriteY:        .res    SPRITE_COUNT    ;   row (top), SPRITE_HIDDEN = not drawn
+spriteSrcX:     .res    SPRITE_COUNT    ;   art in the background (top left,
+spriteSrcY:     .res    SPRITE_COUNT    ;     row even)
+spriteW:        .res    SPRITE_COUNT    ;   columns
+spriteH:        .res    SPRITE_COUNT    ;   rows (even)
+spriteIndex:    .byte   0       ; drawSprite working values
+spriteCol:      .byte   0
+spriteCols:     .byte   0
+spriteRow:      .byte   0
+spriteRows:     .byte   0
+spriteSrcCol:   .byte   0
+spriteSrcRow:   .byte   0
+spriteBgTop:    .byte   0
+spriteBgBottom: .byte   0
+spriteByte:     .byte   0
+spriteNibble:   .byte   0
+boulderYLo:     .res    SPRITE_COUNT    ; boulders: row fraction (spriteY = row)
+boulderVYLo:    .res    SPRITE_COUNT    ;   rows per column, signed 8.8
+boulderVYHi:    .res    SPRITE_COUNT
+boulderWait:    .res    SPRITE_COUNT    ;   ticks to the next column
+boulderDX:      .byte   0       ; throwBoulder: columns to the player
+boulderDY:      .byte   0       ;   rows to the player (signed)
+divRemainder:   .byte   0
+divQuotient:    .byte   0
+boulderIndex:   .byte   0       ; moveBoulders, boulderTouch
+boulderCol:     .byte   0
+shiftRow:       .byte   0       ; shiftAreaDown: destination row
 removeType:     .byte   0       ; removeObjects: OBJ_* to remove
 rectCol:        .byte   0       ; copyRect working values
 rectW:          .byte   0
@@ -5467,15 +6567,16 @@ levelNext:
     .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
     .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
     .byte   LEVEL_BLUE_3        ; blue_2
-    .byte   LEVEL_WARP          ; blue_3 (no boss yet: hole stays open)
+    .byte   LEVEL_BLUE_BOSS     ; blue_3
+    .byte   LEVEL_WARP          ; blue_boss
 .assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"

@@ -61,7 +61,7 @@ planned, so the player must not follow the friend out.
 - **Display:** 60Hz double buffering. `gameLoop` per page: `gameTick`
   (`readInput`, `moveObjects`, `playerUpdate`, `checkObjects`,
   `checkRegions`, `updateTimers`, `processEvents`, `updateScrollOffset`),
-  `drawScreen1/2`, `drawBulletWarnings`, `drawActors`, `drawPlayer`,
+  `drawScreen1/2`, `drawBulletWarnings`, `drawActors`, `drawSprites`, `drawPlayer`,
   `drawDeathSpot`, (`drawSpillFlash` in debug), `waitVBL`, flip.
 - **Death freeze:** the default `EVT_PLAYER_DEATH` handler sets
   `deathTicks` = `DEATH_TICKS` (20, 1/3 s) instead of respawning. While
@@ -86,6 +86,8 @@ planned, so the player must not follow the friend out.
   invisible over white; white is only used for clouds out of reach).
   Screen column = `playerXHi − scrollOffset`; that is `PLAYER_SCREEN_X`
   (20) unless the level is locked. Not drawn if off screen.
+  `playerMinX` (0 = none): `playerMoveX` treats moving left of that
+  column as a wall (a boss: blue_boss sets 24); `startLevel` clears it.
 - **Scrolling:** `scrollOffset = playerXHi − 20`, or the fixed
   `levelScroll` column on a locked level (`followColumn`). Camera pans
   for handlers: `panCamera` (A = left column) slides one column every
@@ -157,7 +159,7 @@ planned, so the player must not follow the friend out.
 | `EVT_LEVEL_START` 0 | levelId | | nothing |
 | `EVT_LEVEL_END` 1 | | | `advanceLevel` (level sound, next level, wraps to 0); Space cheat posts it |
 | `EVT_FALL_OFF` 2 | column | | posts `EVT_LEVEL_END` |
-| `EVT_PLAYER_DEATH` 3 | `DEATH_SPIKE/CRUSH/DRIP/BULLET/KEY` | | death sound, freeze (`deathTicks`), then `respawnPlayer`; KEY = Return: quietly, at once |
+| `EVT_PLAYER_DEATH` 3 | `DEATH_SPIKE/CRUSH/DRIP/BULLET/KEY/BOULDER` | | death sound, freeze (`deathTicks`), then `respawnPlayer`; KEY = Return: quietly, at once |
 | `EVT_CHECKPOINT` 4 | object | | checkpoint sound |
 | `EVT_SWITCH` 5 | object | `SWITCH_TOP/BELOW/SIDE` | `pressSwitch` (flash + click; otherwise acts as background) |
 | `EVT_TIMER` 6 | timer | | `TUNE_TIMER` (0): `tuneTimer` (next note); others nothing |
@@ -172,7 +174,8 @@ planned, so the player must not follow the friend out.
   `advanceLevel`, `playSound`, `playNote`, `playTune` (A = `TUNE_*`),
   `lockInput` / `unlockInput`, `startTimer` (use timers 1–4 alongside
   tunes), `setRegion` / `clearRegion`, `copyRect`, `copyArea`,
-  `swapColorRect`, actors, `panCamera` / `returnCamera`.
+  `shiftAreaDown`, `swapColorRect`, actors, sprites, `playBubble`,
+  `panCamera` / `returnCamera`.
 - **swapColorRect** (A = from color, X = to color, rectangle `swapX/Y`,
   `swapW` columns × `swapH` pixel rows, any row/height, columns wrap,
   rows within 0–47, W/H ≥ 1): recolors matching background pixels,
@@ -208,6 +211,19 @@ planned, so the player must not follow the friend out.
   background → background (art parked off screen on a locked level), no
   wrap, ~16 cycles/byte. (A keep-the-bottom-row option was removed once
   the boss art was made byte aligned.)
+- **shiftAreaDown** (`areaDstX/Y`, `areaW`, `areaH` even, ≥ 2): moves
+  that background rectangle down a byte row (bottom-up copy): the bottom
+  2 rows are lost, the top 2 become `levelBgColor`. ~16 cycles/byte
+  (blue_boss sink: 25×36 ≈ 7K cycles a step).
+- **Sprites:** `spriteX/Y/SrcX/SrcY/W/H` (`SPRITE_COUNT` = 2,
+  `SPRITE_HIDDEN` = $FF in `spriteY`), drawn by `drawSprites` after the
+  actors: the W×H art at (SrcX, SrcY) in `background` (source row and
+  height even), any destination row (odd rows shift the nibbles:
+  `spriteOddTop/Bottom`), `levelBgColor` pixels transparent. Screen only
+  (not solid; handlers check touches). Cut at the right and bottom edges;
+  a sprite whose left edge is off screen isn't drawn. ~45 cycles/byte
+  (4×4: ~600 cycles, ~1000 on an odd row). `startLevel` hides them.
+  Verified in the emulator (odd row, transparency).
 - **Title scene** (`titleEvents`, timers 1 friends / 2 script, region
   slot 0, camera pan): tune; 4 friend actors hop randomly via `random`:
   each rests
@@ -252,8 +268,8 @@ planned, so the player must not follow the friend out.
 - **levelNext** (with `levelHandlerLo/Hi` just before the page-aligned
   `lineOffset` table, so they fill its padding; one entry per level, asserted):
   the level `advanceLevel` goes to (falling off by default, the Space
-  cheat). green_1 → green_2 → green_boss; blue_1 → blue_2 → blue_3;
-  bosses → warp; blue_3, purple_1, yellow_1 → warp for now (no bosses yet, so their holes
+  cheat). green_1 → green_2 → green_boss; blue_1 → blue_2 → blue_3 →
+  blue_boss; bosses → warp; purple_1, yellow_1 → warp for now (no bosses yet, so their holes
   stay open: only bosses set `bossesDefeated`).
 - **Ghosts** (`ghostEvents`, the handler of level_blue_2 and
   level_blue_3): timed color swaps, one row per switch in the shared
@@ -271,12 +287,15 @@ planned, so the player must not follow the friend out.
   working). blue_2: ledge = upper switch (22,20), the 3 pink (shadow)
   platforms (row 11, columns 20–60) → medium blue (solid); doors = lower
   switch (71,38), the 6 medium blue doors (columns 15–59, rows 32–40) →
-  pink (open). blue_3: 4 ghosts, see Levels. Pink
+  pink (open). blue_3: 4 ghosts, see Levels. blue_boss: 1, the
+  switch's cooldown (see Levels). Pink
   is the only possible "open" color: swapping to the background couldn't
   be undone. A swap that leaves the player inside something solid (a
   door closing on them) pushes them one column right (`ghostPushOut`;
   right of every door is open; author's choice: right, not left, so the
-  last door can't skip to the exit), or `DEATH_CRUSH` if that's solid. The door swap is
+  last door can't skip to the exit), else one row down (author's
+  choice: blue_boss's ledge turns solid while the player is in it,
+  bumping the switch above), or `DEATH_CRUSH` if both are solid. The door swap is
   405 pixels, ~18K cycles: may drop a frame. Each switch (if its
   `ghostStepsLeft` = 0) swaps with `swapColorRect` + `SND_CLUNK`,
   for its `ghostSeconds` (blue_2: 8 s, tested: author says 8 is right; 3 too short, 10 too easy; blue_3's bridge 10 s, the author's choice for its round trip): `SND_CLINK` every second
@@ -285,8 +304,10 @@ planned, so the player must not follow the friend out.
   the end, then re-armed; presses meanwhile are ignored. `ghostStepsLeft`
   counts timer steps (seconds + `GHOST_QUICK_STEPS` − 1). `EVT_LEVEL_START` re-arms.
 - **Beaten worlds:** `bossesDefeated` (`DEFEATED_GREEN/BLUE/PURPLE/YELLOW`
-  = $01/$02/$04/$08, hole order, `warpHoleBit`); `bossSwitch` sets
-  green. Each warp start fills every beaten hole: `copyArea` of its 10
+  = $01/$02/$04/$08, hole order, `warpHoleBit`); set only when a boss's
+  outro is over (author's choice: the friend has run off, the controls
+  come back: `bossFriendStep` green, `blueFriendStep` blue), so the Space
+  cheat never counts. Each warp start fills every beaten hole: `copyArea` of its 10
   columns from +`WARP_FILL_SRC`=64, rows `WARP_FILL_Y`=38–47, and adds its
   friend hopping (`FRIEND_HOP`, title style) at `warpFriendX`, row
   `WARP_HOP_Y`=37. `gameStart` clears it. `warpFriendX/Color` tables.
@@ -338,11 +359,11 @@ planned, so the player must not follow the friend out.
   emulator against levels.bin) → reset queue/timers, pick handler →
   `initObjects` → player start → `playerInit` → post
   `EVT_LEVEL_START`.
-- Order (= ids 0–9): 0 `level0` (title page), 1 `level_warp` (pick a
+- Order (= ids 0–10): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
   5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`,
-  8 `level_blue_2`, 9 `level_blue_3` (appended; play order comes from
-  `levelNext`). Procs are
+  8 `level_blue_2`, 9 `level_blue_3`, 10 `level_blue_boss` (appended;
+  play order comes from `levelNext`). Procs are
   `level0Data`, `levelWarpData`, `levelBlue1Data`, … Worlds: each has a
   friend whose color matches the world, 2–4 levels + a boss (planned).
   The boss level's dark green spike color is intentional.
@@ -368,6 +389,75 @@ planned, so the player must not follow the friend out.
   Switches never set the respawn point here (author's choice: a
   crumbling ledge is under the top right switch); only `bossSwitch`
   does that.
+- **level_blue_boss** (id 10, `blueBossEvents`; the author's art and
+  design; builds, emulator-tested script, untested in AppleWin). Locked
+  screen 0–39; start (24,3). Art (all byte aligned): bricks rows 32–33
+  (columns 3–25), 3 pillars rows 34–41 at columns 3–8, 12–17, 20–25
+  (undamaged, slightly, more), magenta lava below, row 42 the way out
+  (stays), the cage (medium blue, columns 31–37, rows 35–39, on a dark
+  blue floor, row 40; friend at (34,39); its way out medium blue along
+  row 39 to the right wall pixel (39,39)), a dark blue floor block above
+  it (columns 29–39, rows 31–33: Nibble lands there when the crumbling
+  ledges are gone; author's change, replacing a lava → wall swap in
+  the outro), the exit plug (medium blue, column 1, rows 42–47), a
+  staircase of 5 light gray crumbling ledges (rows 27…11) up to the switch (35–37, row 6, in a gray box) with a
+  pink ghost ledge under it (34–38, row 7; shadow ring at 111–113,
+  rows 4–6). Off screen: arm-up frame (rock in hand) columns 41–63 and
+  straight-arms frame 79–101, rows 8–31, both drawn at columns 1–23
+  (they're 38 apart, so offsets +40 and +78: the bodies line up); rows
+  6–7 and 32–33 of the copies are blank, so a 26-row copy erases above
+  or below him (`blueBossDraw`: A = source column, X = source row, Y =
+  destination row). Boulder 4×4 at (41,38) (same as the rock in the
+  arm-up frame at screen (1,16)); explosion 72–77 × 34–41; blank
+  64–69 × 34–41 (erases a pillar).
+  Script (`bluePhase`, timer 2): locked, wait until Nibble lands
+  (`FLAG_GROUND`), `BLUE_DROP_DELAY` 30, the boss drops in (top at rows
+  2, 4, 6, 8, `BLUE_DROP_TICKS` 3), thunk (`SND_BUMP`) that bumps
+  Nibble from 24 to 25 (`bluePushPlayer`, introducing what his hops do;
+  author's request), `BLUE_SONG_DELAY` 30, `TUNE_BOSS`; its
+  `EVT_TUNE_END` unlocks (like green). Fight:
+  idle `BLUE_IDLE_MIN` 40 + (`random` & $3F) ticks, then 1 in 4 a hop
+  (`SND_JUMP`, 2 rows up for `BLUE_HOP_TICKS` 10, down with a thunk;
+  `bluePushPlayer`: Nibble standing on row 31 at column ≤ 25 is pushed a
+  column right if open, so from 25 into the lava), else a throw (arm-up
+  frame for `BLUE_ARM_TICKS` 60, then the straight frame + a boulder,
+  `SND_PEW`). `playerMinX` = `BLUE_LEFT_LIMIT` 22 (author's request: 2
+  more than his edge; under his right arm, rows 22–25, beside his right
+  foot at 21; a held jump peaks at row 26, so he can't come down on
+  Nibble) until he has sunk.
+  Boulders (`throwBoulder`, `moveBoulders`, `boulderTouch`; timer 4,
+  every tick): start at (1,16), a column right every `BOULDER_STEP` 3
+  ticks, rows by an 8.8 slope = (player row − 18) × 256 / (player
+  column − 3) (a small divide; |slope| < 1), aimed so the boulder's
+  middle crosses the player; kept on rows 0–44; smashed (`SND_CRACK`)
+  after column 35 (the wall is 39). Touching a non-transparent pixel of
+  the art kills (`DEATH_BOULDER`). Simulated: an idle Nibble on the
+  bricks gets hit.
+  Switch: a row in the `ghost*` tables (cooldown 8 s, the pink ledge
+  turns medium blue); `blueBossEvents` passes everything it doesn't
+  handle to `ghostEvents`. `blueSwitch`: during the fight, with the
+  ghost armed and no pillar exploding, the press goes to `ghostEvents`
+  first, then `bluePillarHit`: each pillar left takes the next one's art
+  (right to left), the explosion goes on the rightmost
+  (`SND_CRUMBLE`), `BLUE_EXPLODE_TICKS` 20 later the blank (`blueTick`).
+  Last pillar (author worried about dying in the outro): lock, stop the
+  script, hide the boulders (Nibble falling down the crumbling ledges
+  lands on the floor block), the friend stands. After the blank: sink (18 steps of
+  `shiftAreaDown` on columns 1–25, rows 6–41, `playBubble`, 6 ticks
+  each; rows 6–7 in case he's mid hop), `playerMinX` = 0, medium blue
+  gone (`blueSwap` tables: the cage, columns 31–39 × rows 35–39, incl.
+  the way out along row 39 → black; exit → black),
+  `SND_SWITCH`, 60 ticks, `TUNE_TITLE`, its end + 60, the friend cheers
+  and runs off through (39,39), which is then plugged dark blue,
+  `DEFEATED_BLUE`, unlock. Falling off at column 1 ends the level.
+  Emulator-tested with this art: Nibble ends the outro safe at (36,30). The
+  switch's 8 s cooldown can outlast the outro (the ledge is still medium
+  blue for a moment after the unlock). Friend steps run from timer 4 (a counter),
+  so timers are 0 tune, 1 ghost, 2 script, 4 every tick (3 free; fewer
+  events per tick). Emulator test: intro, fight (hops, throws, deaths),
+  3 presses (one during the cooldown ignored), outro to the end; rows
+  42–47 unchanged except the exit, no medium blue left, the sink area
+  empty.
 - **Color conventions** (author's, all worlds except yellow): moving
   platforms light blue, checkpoints yellow, crumbling ledges orange,
   switches aqua, drips = the spike color (poison). Spike colors: blue and
@@ -380,10 +470,10 @@ planned, so the player must not follow the friend out.
   `Level` line; a `LEVEL_*` entry at the same position in the
   `levelDefs.asm` enum; a `levelNext` entry and a `levelHandlerLo/Hi`
   entry for its id in `game.asm`.
-- **Memory:** the binary loads at `$2000`, 17258 bytes incl. the `$3A`
-  byte header (17,200 on disk), code + packed levels ending at `$632F`
-  (asserted below `$BF00`): ~8K code/data + 9.2K levels (10). Code and
-  levels share the ~23K left below `$BF00` (~25 more average levels; each
+- **Memory:** the binary loads at `$2000`, 20074 bytes incl. the `$3A`
+  byte header (20,016 on disk), code + packed levels ending at `$6E2F`
+  (asserted below `$BF00`): ~9.8K code/data + 10K levels (11). Code and
+  levels share the ~20K left below `$BF00` (~22 more average levels; each
   1K of code costs about one level). If it runs out: aux memory (as in
   commit a7351ab) or LZ packing.
 

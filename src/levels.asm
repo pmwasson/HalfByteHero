@@ -60,6 +60,10 @@
 .include "level_blue_3.asm"
 .endproc
 
+.proc levelBlueBossData         ; the cyclops (work in progress)
+.include "level_blue_boss.asm"
+.endproc
+
 levelsEnd:
 
 ; Check each level's size and that it sits at its LEVEL_* number
@@ -78,5 +82,6 @@ levelsEnd:
     Level   levelGreenBossData, LEVEL_GREEN_BOSS
     Level   levelBlue2Data,     LEVEL_BLUE_2
     Level   levelBlue3Data,     LEVEL_BLUE_3
+    Level   levelBlueBossData,  LEVEL_BLUE_BOSS
 
 .assert levelsEnd - level0Data::levelData = LEVEL_COUNT * LEVEL_SIZE, error, "a level is missing a Level line or LEVEL_* entry"
