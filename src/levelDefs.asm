@@ -13,6 +13,7 @@ OBJ_LEDGE           = 4         ; crumbling ledge
 OBJ_DRIP            = 5         ; drip falling from the ceiling
 OBJ_BULLET          = 6         ; bullet fired along a horizontal path
 OBJ_SWITCH          = 7         ; 3 pixel switch: posts EVT_SWITCH when pressed
+OBJ_GEYSER          = 8         ; column shooting up from its pixel and back
 
 ; Every level is the same size, page aligned (asserted in levels.asm and
 ; game.asm)
@@ -35,5 +36,6 @@ LEVEL_PAGES         = LEVEL_SIZE / 256
     LEVEL_BLUE_BOSS             ; 10
     LEVEL_PURPLE_2              ; 11
     LEVEL_YELLOW_BOSS           ; 12
+    LEVEL_GREEN_3               ; 13
     LEVEL_COUNT
 .endenum

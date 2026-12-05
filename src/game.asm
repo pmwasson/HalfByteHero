@@ -1393,6 +1393,14 @@ DRIP_FALL           = 2         ; ticks per row falling (power of 2)
 DRIP_STAGGER        = $3F       ; starting timer = (objX * 4) & DRIP_STAGGER
 .assert (DRIP_FALL & (DRIP_FALL - 1)) = 0, error, "DRIP_FALL must be a power of 2"
 
+GEYSER_WAIT         = DRIP_WAIT ; ticks at the bottom between shots
+GEYSER_G            = 12        ; gravity, rows/tick^2 * 256 (Nibble falls
+                                ;   at $26/4 = 9.5: a geyser drops away
+                                ;   from under a rider at its peak)
+GEYSER_FALL_LEN     = 46        ; geyserFall entries: reaches 47 rows
+.assert (GEYSER_G * (GEYSER_FALL_LEN - 1) * (GEYSER_FALL_LEN - 1)) / 512 >= PLAYFIELD_HEIGHT - 1, error, "geyserFall must reach the tallest path"
+.assert GEYSER_WAIT + 2 * (GEYSER_FALL_LEN - 1) < 256, error, "geyser timer must fit in 8 bits"
+
 LEDGE_FLASH         = 4         ; ticks white when first stepped on
 LEDGE_SOLID         = 36        ; then ticks in its own color
 LEDGE_WARN          = 20        ; then ticks white before it falls
@@ -1881,6 +1889,14 @@ bump:                           ; stay in this row at its top edge
 ;       objColor        color: levelSpikeColor kills, others push
 ;       objDir          timer
 ;
+;   OBJ_GEYSER  column shooting up from its bottom pixel (see updateGeyser)
+;       objX            column
+;       objY            current top row of the column
+;       objMin, objMax  top and bottom rows of its path
+;       objColor        color: levelSpikeColor kills, others lift the player
+;       objDir          timer
+;       objPhase        ticks from the bottom to the top (geyserInit)
+;
 ;   OBJ_SWITCH  3 solid pixels, horizontal or vertical (in the level
 ;               data, so it is solid like any background)
 ;       objX, objY      top left
@@ -1939,6 +1955,11 @@ mod:
     jsr     staggerTimer        ; starts invisible: not drawn
     jmp     next
 notBullet:
+    cmp     #OBJ_GEYSER
+    bne     notGeyser
+    jsr     geyserInit
+    jmp     row
+notGeyser:
     cmp     #OBJ_DRIP
     bne     row
     jsr     staggerTimer
@@ -2364,6 +2385,13 @@ notLedge:
     jsr     updateDrip
     jmp     next
 notDrip:
+    cmp     #OBJ_GEYSER
+    bne     notGeyser
+    bit     inputLocked         ; controls locked (a cutscene): wait
+    bmi     next
+    jsr     updateGeyser
+    jmp     next
+notGeyser:
     cmp     #OBJ_BULLET
     bne     notBullet
     bit     inputLocked         ; controls locked (a cutscene): wait
@@ -2464,6 +2492,154 @@ top:
     jmp     drawObjRow          ; tail call
 
 .endproc
+
+;-----------------------------------------------------------------------------
+; geyserInit / updateGeyser
+;
+; Geyser X (= objIndex): a column of its color from its bottom pixel
+; (objMax) up to objY. objDir is its timer, counting up every tick: it
+; waits GEYSER_WAIT (just the bottom pixel), then shoots up and falls
+; back like a thrown ball: geyserFall[t] is how far something dropped
+; from rest falls in t ticks (gravity GEYSER_G), and the path's height H
+; is reached after T = objPhase ticks (the first t with geyserFall[t] >=
+; H, geyserInit), so at tick k of the flight (0..2T) the top is at row
+; objMin + geyserFall[|k - T|] (no lower than objMax): fast at the
+; bottom, hanging at the top. Then the timer starts over. A bubble on
+; launch if on screen. The column is solid background: a spike colored
+; one kills like spikes. Rising into the player (geyserHit): spike color
+; kills, any other color lifts them a row (crushed if that's solid).
+;-----------------------------------------------------------------------------
+
+.proc   geyserInit
+    jsr     staggerTimer
+    lda     objMax,x            ; H
+    sec
+    sbc     objMin,x
+    sta     geyserTemp
+    ldy     #0
+find:
+    lda     geyserFall,y
+    cmp     geyserTemp
+    bcs     found
+    iny
+    bne     find
+found:
+    tya
+    sta     objPhase,x          ; T
+    rts
+.endproc
+
+.proc   updateGeyser
+
+    inc     objDir,x
+    lda     objDir,x
+    sec
+    sbc     #GEYSER_WAIT
+    bcc     done                ; waiting at the bottom
+    sta     geyserTemp          ; k
+    bne     flying
+    lda     #SND_BUBBLE         ; launch: a bubble if on screen
+    jsr     objectSound
+    lda     soundId
+    cmp     #SND_BUBBLE
+    bne     flying
+    jsr     random              ; (playBubble's random pitch)
+    and     #BUBBLE_RANDOM
+    clc
+    adc     #BUBBLE_PITCH
+    sta     soundPitch
+    ldx     objIndex
+flying:
+    lda     objPhase,x          ; past 2T: start over
+    asl
+    cmp     geyserTemp
+    bcs     :+
+    lda     #0
+    sta     objDir,x
+    rts
+:
+    lda     geyserTemp          ; |k - T|
+    sec
+    sbc     objPhase,x
+    bcs     :+
+    eor     #$FF
+    adc     #1
+:
+    tay
+    lda     geyserFall,y        ; top = objMin + fallen, at most objMax
+    clc
+    adc     objMin,x
+    cmp     objMax,x
+    bcc     :+
+    lda     objMax,x
+:
+    sta     geyserTop
+    cmp     objY,x
+    beq     done
+    bcc     rise
+
+fall:                           ; erase from the old top down
+    lda     levelBgColor
+    jsr     drawObjRow          ; (returns X = objIndex)
+    inc     objY,x
+    lda     objY,x
+    cmp     geyserTop
+    bne     fall
+done:
+    rts
+
+rise:                           ; draw up to the new top
+    dec     objY,x
+    jsr     geyserHit
+    lda     objColor,x
+    jsr     drawObjRow
+    lda     objY,x
+    cmp     geyserTop
+    bne     rise
+    rts
+
+.endproc
+
+; The rising geyser X's new top pixel (objY) is where the player is: a
+; spike colored one kills, any other color lifts them a row (crushed if
+; that row is solid). Returns X = objIndex
+.proc   geyserHit
+    bit     playerActive
+    bpl     done
+    lda     objX,x
+    cmp     playerXHi
+    bne     done
+    lda     objY,x
+    cmp     playerYHi
+    bne     done
+    lda     objColor,x
+    cmp     levelSpikeColor
+    bne     lift
+    lda     #DEATH_SPIKE
+    jmp     kill
+lift:
+    ldx     playerXHi
+    ldy     playerYHi
+    dey
+    jsr     isSolid             ; (keeps X and Y)
+    bcs     crush
+    sty     playerYHi
+    bcc     done                ; (always)
+crush:
+    lda     #DEATH_CRUSH
+kill:
+    jsr     killPlayer
+done:
+    ldx     objIndex
+    rts
+.endproc
+
+; Rows something dropped from rest has fallen after t ticks (gravity
+; GEYSER_G rows/tick^2 * 256)
+geyserFall:
+.repeat GEYSER_FALL_LEN, t
+    .byte   (GEYSER_G * t * t) / 512
+.endrepeat
 
 ;-----------------------------------------------------------------------------
 ; updateBullet
@@ -5960,8 +6136,10 @@ YB_HOP_TICKS        = 3         ; ticks per hop step
     jmp     ybOutroStep         ; tail call
 notTimer:
     jmp     defaultEventHandler ; tail call
-hole:
-    jmp     lockInput           ; tail call (fell in the hole)
+hole:                           ; fell in the hole: once only (after
+    ldx     #0                  ;   the outro Nibble may climb out and
+    jsr     clearRegion         ;   drop back in to leave)
+    jmp     lockInput           ; tail call
 tuneEnd:
     cpx     #TUNE_BOSS
     bne     notBoss
@@ -7465,6 +7643,8 @@ objOnColor:     .res    OBJ_TABLE_SIZE  ; its color in the level (switchOn)
 objIndex:       .byte   0       ; object being processed
 platPixels:     .byte   0       ; pixels left to draw (drawObjRow)
 platColor:      .byte   0       ; color being drawn (drawObjRow)
+geyserTemp:     .byte   0       ; updateGeyser / geyserInit working values
+geyserTop:      .byte   0
 platMask:       .byte   0       ; nibble to keep (drawObjRow)
 platLead:       .byte   0       ; column being drawn (moveHPlat)
 platTrail:      .byte   0       ; column being erased (moveHPlat)
@@ -7514,7 +7694,7 @@ levelNext:
     .byte   LEVEL_BLUE_2        ; blue_1
     .byte   LEVEL_PURPLE_2      ; purple_1
     .byte   LEVEL_GREEN_2       ; green_1
-    .byte   LEVEL_GREEN_BOSS    ; green_2
+    .byte   LEVEL_GREEN_3       ; green_2
     .byte   LEVEL_YELLOW_BOSS   ; yellow_1
     .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
     .byte   LEVEL_BLUE_3        ; blue_2
@@ -7522,14 +7702,15 @@ levelNext:
     .byte   LEVEL_WARP          ; blue_boss
     .byte   LEVEL_WARP          ; purple_2 (no boss yet: hole stays open)
     .byte   LEVEL_WARP          ; yellow_boss
+    .byte   LEVEL_GREEN_BOSS    ; green_3
 .assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss       11 level_purple_2        12 level_yellow_boss
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler,    yellowBossEvents
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler,    yellowBossEvents
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss       11 level_purple_2        12 level_yellow_boss     13 level_green_3
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler,    yellowBossEvents,       defaultEventHandler
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler,    yellowBossEvents,       defaultEventHandler
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"

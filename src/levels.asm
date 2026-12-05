@@ -72,6 +72,10 @@
 .include "level_yellow_boss.asm"
 .endproc
 
+.proc levelGreen3Data
+.include "level_green_3.asm"
+.endproc
+
 levelsEnd:
 
 ; Check each level's size and that it sits at its LEVEL_* number
@@ -93,5 +97,6 @@ levelsEnd:
     Level   levelBlueBossData,  LEVEL_BLUE_BOSS
     Level   levelPurple2Data,   LEVEL_PURPLE_2
     Level   levelYellowBossData, LEVEL_YELLOW_BOSS
+    Level   levelGreen3Data,    LEVEL_GREEN_3
 
 .assert levelsEnd - level0Data::levelData = LEVEL_COUNT * LEVEL_SIZE, error, "a level is missing a Level line or LEVEL_* entry"

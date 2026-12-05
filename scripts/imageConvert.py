@@ -99,6 +99,13 @@ APPLE2_PALETTE = [
 #                             Drips (and vertical platforms starting at
 #                             the top) can sit side by side if their path
 #                             colors alternate
+#                 geyser:     a 1 wide vertical path with the geyser
+#                             pixel at the bottom (it may be part of a
+#                             wider row of its color, e.g. a lava pool's
+#                             surface). It shoots up as a column to the
+#                             top of the path and falls back. Spike color
+#                             kills; any other color lifts the player (so
+#                             the row above the path must be open)
 #
 # Player start: the level must have exactly one lone white (COLOR_WHITE)
 # pixel, i.e. with no white among its 8 neighbors. It becomes background.
@@ -337,6 +344,10 @@ def find_platforms(pix, bg):
                     enclosed = all(is_path(x, y + step, marker) for x in range(bx0, bx1 + 1))
                     cands.append(('V', strip, enclosed))
 
+        if not cands and bx0 == bx1 and is_color(bx0, by1 + 1):
+            # A 1 wide path on a wider row of one color (a geyser in a
+            # pool): just the pixel under the path
+            cands.append(('V', (by1 + 1, bx0, bx0, pix[by1 + 1][bx0]), False))
         if not cands:
             raise LevelError(f"{where} has no platform touching it (horizontal paths go beside "
                              f"the platform, vertical paths above/below it at the same width)")
@@ -387,12 +398,18 @@ def find_platforms(pix, bg):
             objects.append(dict(type='OBJ_HPLAT', x=x0, y=y, width=width, color=color,
                                 min=lo, max=objMax, dir=0xFF if x0 == objMax else 1))
         elif width == 1:
-            # 1 wide vertical path: a drip, which starts at the top
-            if y != lo:
-                raise LevelError(f"drip at ({x0},{y}) must be at the top of its path "
-                                 f"(vertical platforms must be at least 2 wide)")
-            objects.append(dict(type='OBJ_DRIP', x=x0, y=y, width=1, color=color,
-                                min=lo, max=hi, dir=0))
+            # 1 wide vertical path: a drip (starts at the top) or a geyser
+            # (starts at the bottom)
+            if y == lo:
+                objects.append(dict(type='OBJ_DRIP', x=x0, y=y, width=1, color=color,
+                                    min=lo, max=hi, dir=0))
+            elif y == hi:
+                objects.append(dict(type='OBJ_GEYSER', x=x0, y=y, width=1, color=color,
+                                    min=lo, max=hi, dir=0))
+            else:
+                raise LevelError(f"1 wide vertical path object at ({x0},{y}) must be at the "
+                                 f"top (drip) or bottom (geyser) of its path (vertical "
+                                 f"platforms must be at least 2 wide)")
         else:
             objects.append(dict(type='OBJ_VPLAT', x=x0, y=y, width=width, color=color,
                                 min=lo, max=hi, dir=0xFF if y == hi else 1))
@@ -611,6 +628,16 @@ def convert_level(infile, outfile, level_id):
             if o['color'] == shadow:
                 raise LevelError(f"{o['type']} at ({o['x']},{o['y']}) is the shadow color "
                                  f"(${shadow:X}); objects can't be the shadow color")
+
+    # A geyser that lifts the player (not the spike color) carries them to
+    # the row above its path: that must be open, or they'd be crushed
+    for o in objects:
+        if o['type'] == 'OBJ_GEYSER' and o['color'] != spike:
+            above = o['min'] - 1
+            if above < 0 or not (pix[above][o['x']] in (bg, shadow)
+                                 or pix[above][o['x']] in PATH_MARKERS):
+                raise LevelError(f"geyser at ({o['x']},{o['y']}) lifts the player: the pixel "
+                                 f"above the top of its path ({o['x']},{above}) must be open")
 
     # Platforms and paths become background in the data
     for y in range(LEVEL_H):

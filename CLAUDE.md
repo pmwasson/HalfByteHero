@@ -276,7 +276,7 @@ planned, so the player must not follow the friend out.
 - **levelNext** (with `levelHandlerLo/Hi` just before the page-aligned
   `lineOffset` table, so they fill its padding; one entry per level, asserted):
   the level `advanceLevel` goes to (falling off by default, the Space
-  cheat). green_1 → green_2 → green_boss; blue_1 → blue_2 → blue_3 →
+  cheat). green_1 → green_2 → green_3 → green_boss; blue_1 → blue_2 → blue_3 →
   blue_boss; purple_1 → purple_2; yellow_1 → yellow_boss; bosses → warp;
   purple_2 → warp for now (no boss yet, so its hole stays open: only
   bosses set `bossesDefeated`; the yellow boss doesn't set it yet either).
@@ -371,12 +371,13 @@ planned, so the player must not follow the friend out.
   emulator against levels.bin) → reset queue/timers, pick handler →
   `initObjects` → player start → `playerInit` → post
   `EVT_LEVEL_START`.
-- Order (= ids 0–12): 0 `level0` (title page), 1 `level_warp` (pick a
+- Order (= ids 0–13): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
   5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`,
   8 `level_blue_2`, 9 `level_blue_3`, 10 `level_blue_boss`,
   11 `level_purple_2` (the author's, in progress), 12
-  `level_yellow_boss` (appended; play order comes from `levelNext`). Procs are
+  `level_yellow_boss`, 13 `level_green_3` (the author's geyser test, in
+  progress) (appended; play order comes from `levelNext`). Procs are
   `level0Data`, `levelWarpData`, `levelBlue1Data`, … Worlds: each has a
   friend whose color matches the world, 2–4 levels + a boss (planned).
   The boss level's dark green spike color is intentional.
@@ -508,7 +509,9 @@ planned, so the player must not follow the friend out.
   120–126, rows 36–41, standing row 40); the cage's left wall stops
   Nibble over the 1-wide hole at column 119 (rows 43–44), which drops
   into a tunnel (row 45) leading left and off the bottom at columns
-  107–109. `REGION_YELLOW_HOLE` (119, 43–45) locks the controls; at
+  107–109. `REGION_YELLOW_HOLE` (119, 43–45) locks the controls, once
+  (the handler clears the region: after the outro Nibble may climb out
+  and drop back in, which used to lock him for good); at
   `YB_CAGE_HIT` 242 the boulder smashes into it (`SND_CRACK`), the cage
   → background (`swapColorRect`), the friend stands on row 41; the
   boulder spins in place (`ybSpinStep`: 16 frames, 4 ticks each, a
@@ -591,6 +594,11 @@ touch). Fill the pixels the object sweeps but doesn't start on:
   the other end.
 - Vertical: a rectangle the platform's width above/below it.
 - Drip: 1-wide vertical path with the drip pixel at the top.
+- Geyser: 1-wide vertical path with the geyser pixel at the bottom (it
+  may be part of a wider row of its color, e.g. a lava pool's surface:
+  then just the pixel under the path). A pixel mid-path is an error. A
+  geyser that isn't the spike color needs the pixel above its path open
+  (converter error otherwise).
 - Ambiguity rules: a strip with path on both sides wins, else the only
   strip 1 pixel high. A same-colored pixel above/below with its own path
   beside it doesn't count as thickness (stacked bullets). A strip ABOVE a
@@ -637,7 +645,7 @@ deleted `title.png`).
 ## Objects
 
 Types: `OBJ_NONE=0`, `HPLAT=1`, `VPLAT=2`, `CHECKPOINT=3`, `LEDGE=4`,
-`DRIP=5`, `BULLET=6`, `SWITCH=7`. Each platform moves once every
+`DRIP=5`, `BULLET=6`, `SWITCH=7`, `GEYSER=8`. Each platform moves once every
 `PLAT_TICKS=12` ticks, on the tick given by `objPhase` = starting row mod
 12 (a 30-byte table in game memory, set by `initObjects`), so the drawing
 is spread over frames and platforms starting in the same row stay in
@@ -656,6 +664,27 @@ platforms; tested).
 - **Drip:** solid pixel in the background. Waits `DRIP_WAIT=60`, falls a row
   every `DRIP_FALL=2`. Spike color kills; other colors are harmless and
   splash on the player. Start timers staggered by `(objX*4) & $3F`.
+- **Geyser** (author's idea; builds, run in a 6502 emulator on a test
+  level, untested in AppleWin): a column of its color shooting up from
+  its bottom pixel (`objMax`) to the top of its path (`objMin`) and
+  falling back like a thrown ball: shared table `geyserFall[t]` = rows
+  fallen from rest after t ticks at gravity `GEYSER_G` 12/256 rows/tick²
+  (built by `.repeat`; Nibble falls at 9.5/256, so the column drops away
+  from under a rider at the peak: one landing, no repeated land sounds);
+  `geyserInit` stores T (ticks to rise its height H, first t with
+  geyserFall ≥ H) in `objPhase`; flight tick k = 0..2T puts the top at
+  `objMin` + geyserFall[|k−T|] (fast at the bottom, hanging at the top;
+  a 20-row path is ~58 ticks in the air). Waits `GEYSER_WAIT` (=
+  `DRIP_WAIT`, 60) between shots, staggered like drips (`staggerTimer`),
+  a bubble (`SND_BUBBLE`, random pitch) on launch if on screen and idle,
+  skipped while the controls are locked. Drawn incrementally (only the
+  rows the top moves through; the bottom pixel is never erased, so a
+  pool stays whole). Spike color: kills like spikes, and rising into the
+  player kills (`DEATH_SPIKE`). Other colors: an elevator: rising into
+  the player lifts them a row per row (`geyserHit`; `DEATH_CRUSH` if
+  that row is solid). Emulator test: 20-row elevator rides to the row
+  above its path and lands once; rock added above crushes; a lava one
+  kills.
 - **Bullet:** invisible until the timer hits `BULLET_WAIT=120`, then moves a
   column every `BULLET_STEP=3` ticks; afterwards waits a random
   `random & $3F`. For the last `BULLET_WARN=30` ticks before firing, a white
