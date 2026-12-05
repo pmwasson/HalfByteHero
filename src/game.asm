@@ -1348,6 +1348,8 @@ EVT_TUNE_END        = 8         ; X = TUNE_* that finished (see playTune)
 EVT_REGION          = 9         ; X = region slot the player entered (setRegion)
 EVT_CAMERA_DONE     = 10        ; X = CAMERA_PAN (arrived, holding) or
                                 ; CAMERA_RETURN (back on the player)
+EVT_RESPAWN         = 11        ; the player is back (respawnPlayer: after a
+                                ; death, or Return). Default: nothing
 
 CAMERA_FOLLOW       = 0         ; cameraMode: on the player (or levelScroll)
 CAMERA_PAN          = 1         ; sliding to cameraTarget (panCamera)
@@ -3127,10 +3129,12 @@ actors:
     sta     actorColor,x
     dex
     bpl     actors
-    lda     #SPRITE_HIDDEN      ; sprites hidden
-    ldx     #SPRITE_COUNT-1
+    ldx     #SPRITE_COUNT-1     ; sprites hidden, art in the background
 sprites:
+    lda     #SPRITE_HIDDEN
     sta     spriteY,x
+    lda     #0
+    sta     spriteArtHi,x
     dex
     bpl     sprites
     jsr     unlockInput
@@ -3315,14 +3319,17 @@ done:
 ;-----------------------------------------------------------------------------
 ; respawnPlayer
 ;
-; Back to the level start or the last checkpoint reached, active again.
-; What EVT_PLAYER_DEATH leads to by default (after gameTick's death freeze)
+; Back to the level start or the last checkpoint reached, active again,
+; and posts EVT_RESPAWN. What EVT_PLAYER_DEATH leads to by default (after
+; gameTick's death freeze)
 ;-----------------------------------------------------------------------------
 
 .proc   respawnPlayer
     ldx     playerStartX
     ldy     playerStartY
-    jmp     playerInit          ; tail call
+    jsr     playerInit
+    lda     #EVT_RESPAWN
+    jmp     postEvent           ; tail call
 .endproc
 
 ;-----------------------------------------------------------------------------
@@ -3555,13 +3562,17 @@ next:
 ;
 ; Screen overlays bigger than a pixel (e.g. boulders): sprite i is the
 ; spriteW x spriteH art at (spriteSrcX, spriteSrcY) in the background
-; (off screen on a locked level; source row and height even), drawn with
-; its top left at level column spriteX, row spriteY (any row: odd rows
-; shift the nibbles). levelBgColor pixels are transparent. Not solid, never
-; change the level (handlers check touches). spriteY = SPRITE_HIDDEN:
-; not drawn. Columns past the right screen edge are cut off; a sprite
-; whose left edge is off screen isn't drawn (no left clipping). Rows past
-; the bottom are cut off. Handlers move them; startLevel hides them.
+; (off screen on a locked level; source row and height even), or, if
+; spriteArtHi is not 0, in art of its own at spriteArtLo/Hi (byte rows of
+; spriteArtStride bytes, like copyRect art; startLevel sets spriteArtHi
+; to 0), drawn with its top left at level column spriteX, row spriteY
+; (any row: odd rows shift the nibbles). levelBgColor pixels are
+; transparent. Not solid, never change the level (handlers check
+; touches). spriteY = SPRITE_HIDDEN: not drawn. Columns past either
+; screen edge and rows past the bottom are cut off, and so are rows
+; above the top: spriteY may be negative ($F8..$FE), but only even, so
+; it never equals SPRITE_HIDDEN. Handlers move them; startLevel hides
+; them.
 ; ~45 cycles a byte (a 4x4 boulder ~600 cycles, ~1000 on an odd row).
 ; Uses screenPtr0/1 and mapPtr0/1
 ;-----------------------------------------------------------------------------
@@ -3574,8 +3585,8 @@ SPRITE_HIDDEN       = $FF       ; spriteY of a sprite not drawn
     ldx     #SPRITE_COUNT-1
 loop:
     lda     spriteY,x
-    cmp     #PLAYFIELD_HEIGHT
-    bcs     next                ; hidden
+    cmp     #SPRITE_HIDDEN
+    beq     next                ; hidden
     stx     spriteIndex
     jsr     drawSprite
     ldx     spriteIndex
@@ -3594,10 +3605,25 @@ next:
     sbc     scrollOffset
     and     #LEVEL_WIDTH-1
     cmp     #40
+    bcc     onScreen
+    eor     #$FF                ; left edge off screen: columns cut off on
+    adc     #LEVEL_WIDTH        ;   the left = 128 - column (carry set)
+    cmp     spriteW,x
     bcc     :+
-    rts                         ; left edge off screen
+    rts                         ; all of it off screen
 :
+    sta     spriteClip
+    lda     spriteW,x
+    sec
+    sbc     spriteClip
+    sta     spriteCols
+    lda     #0
     sta     spriteCol
+    beq     common              ; (always)
+onScreen:
+    sta     spriteCol
+    lda     #0
+    sta     spriteClip
     lda     #40                 ; columns: spriteW, cut at the right edge
     sec
     sbc     spriteCol
@@ -3606,15 +3632,45 @@ next:
     lda     spriteW,x
 :
     sta     spriteCols
+common:
     lda     spriteY,x
     sta     spriteRow
     lda     spriteSrcX,x
+    clc
+    adc     spriteClip
     sta     spriteSrcCol
     lda     spriteSrcY,x
     sta     spriteSrcRow
     lda     spriteH,x
     lsr
     sta     spriteRows          ; source byte rows
+    lda     spriteArtHi,x       ; art of its own?
+    sta     spriteArtPage
+    beq     transparent         ; no: in the background
+    lda     spriteArtStride,x
+    sta     spriteStride
+    lda     spriteArtLo,x       ; mapPtr = art + column + byte row * stride
+    clc
+    adc     spriteSrcCol
+    sta     mapPtr0
+    lda     spriteArtHi,x
+    adc     #0
+    sta     mapPtr1
+    lda     spriteSrcRow
+    lsr
+    tay
+    beq     transparent
+rowSkip:
+    lda     mapPtr0
+    clc
+    adc     spriteStride
+    sta     mapPtr0
+    bcc     :+
+    inc     mapPtr1
+:
+    dey
+    bne     rowSkip
+transparent:
     lda     levelBgColor        ; transparent as the top / bottom nibble
     sta     spriteBgTop
     asl
@@ -3624,12 +3680,15 @@ next:
     sta     spriteBgBottom
 
 rowLoop:
+    lda     spriteArtPage
+    bne     haveRow             ; own art: mapPtr already on the row
     ldy     spriteSrcRow        ; source byte row -> mapPtr
     jsr     setMapPtr
     lda     mapPtr0
     clc
     adc     spriteSrcCol
     sta     mapPtr0
+haveRow:
     lda     spriteRow
     lsr                         ; A = text row, carry = odd row
     bcs     odd
@@ -3650,6 +3709,15 @@ odd:                            ; odd: the top pixels go to the bottom of
     bcs     nextRow
     jsr     spriteOddBottom
 nextRow:
+    lda     spriteArtPage
+    beq     :+
+    lda     mapPtr0             ; own art: next byte row
+    clc
+    adc     spriteStride
+    sta     mapPtr0
+    bcc     :+
+    inc     mapPtr1
+:
     inc     spriteSrcRow        ; next byte row = 2 pixel rows
     inc     spriteSrcRow
     inc     spriteRow
@@ -4178,7 +4246,7 @@ HOP_WAIT_RANDOM     = $1F       ;   (random & RANDOM), 8..70 ticks
 FRIEND_GREEN_WORLD  = $E        ; aqua
 FRIEND_BLUE_WORLD   = $9        ; orange
 FRIEND_PURPLE_WORLD = $B        ; pink
-FRIEND_YELLOW_WORLD = $D        ; yellow
+FRIEND_YELLOW_WORLD = $7        ; light blue
 
 FRIEND_HOP          = 0         ; friendState values
 FRIEND_STAND        = 1
@@ -5784,6 +5852,633 @@ done:
 .endproc
 
 ;-----------------------------------------------------------------------------
+; yellowBossEvents
+;
+; Event handler for level_yellow_boss: the boulder run. The level is a
+; spiral: one corridor going down a row every 8 columns, twice round the
+; 128 columns (lap 2 under lap 1). Distance along it = column, + 128 on
+; lap 2 (0..255); the floor is row YB_TOP + distance / 8.
+; A boulder (sprite YB_SPRITE, art yellowBoulder: 8 frames of 8x8, black
+; transparent, frame = distance / 2) rolls after Nibble a bit slower than
+; his top speed. Its row comes from its distance, not the ground (so it
+; rolls over holes), and now and then it hops. Touching its art kills
+; (DEATH_BOULDER), and so does its rolling past him (over a dip, or with
+; a hop), so he can't let it by and walk the rest; the hole at the end is
+; past where it stops. No hops from YB_NO_HOP on.
+; Intro (the level start, and a respawn at the start): the controls lock
+; until Nibble lands, then the boulder drops in 2 rows a step at
+; YB_DROP_X (frame 0, upright), thunk; the first time TUNE_BOSS plays,
+; and when it ends the controls come back and the boulder rolls; later
+; the controls come back at once and it rolls after YB_WAIT. A respawn at a
+; checkpoint puts it YB_GAP columns behind Nibble, rolling after
+; YB_WAIT.
+; The end: the yellow friend hops in the cage (light blue, YB_CAGE_*),
+; whose left wall stops Nibble over a 1-wide hole (column 119). Falling
+; in (REGION_YELLOW_HOLE) locks the controls; the boulder rolls over him
+; and at YB_CAGE_HIT smashes into the cage: the cage goes (swapColorRect
+; to the background), the friend stands on the floor, the boulder spins
+; in place with bubbles (YB_SPIN_STEPS), blinks (YB_BLINK_STEPS) and is
+; gone, YB_OUTRO_DELAY,
+; the title tune, YB_OUTRO_DELAY, the friend cheers and runs off, then
+; the yellow world is beaten (DEFEATED_YELLOW), the friend's way out is
+; plugged (YB_PLUG_*: the player must not follow) and the controls come
+; back: the tunnel under the hole leads off the bottom (to the warp).
+; Timers: 0 tune, 1 every tick (ybTick: boulder, friend steps), 2 the
+; outro (ybPhase)
+;-----------------------------------------------------------------------------
+
+YB_TIMER            = 1
+YB_SCRIPT_TIMER     = 2
+YB_SPRITE           = 0
+YB_SIZE             = 8         ; 8x8 frames
+YB_TOP              = 13        ; floor row at distance 0
+YB_SPEED            = $29       ; columns per tick, 8.8 (Nibble: MAX_VX)
+YB_GAP              = 16        ; Nibble's distance - the boulder's at the
+                                ;   start and on a respawn
+YB_WAIT             = 60        ; ticks before it rolls (start, respawn)
+YB_CAGE_HIT         = 242       ; smashes into the cage here (right edge
+                                ;   on column 121)
+YB_NO_HOP           = 232       ; no new hops from here on (it must not
+                                ;   be up in the air over the hole)
+YB_CAGE_X           = 120       ; the cage: columns 120..126, rows 36..41
+YB_CAGE_Y           = 36
+YB_CAGE_W           = 7
+YB_CAGE_H           = 6
+YB_CAGE_COLOR       = $6        ;   medium blue (nowhere else in the level)
+YB_FRIEND           = 0         ; friend index
+YB_FRIEND_X         = 123       ; in the cage, standing row
+YB_FRIEND_Y         = 40
+YB_FREE_Y           = 41        ; standing row once the cage floor is gone
+YB_OUTRO_DELAY      = 60        ; ticks smash -> tune, tune -> cheer
+YB_PLUG_X           = 0         ; the friend's way out (past column 127),
+YB_PLUG_Y           = 41        ;   plugged once he's gone
+YB_ROCK_COLOR       = $5        ;   gray (the rock)
+YB_DROP_X           = 2         ; intro: where the boulder drops in (frame 0)
+YB_DROP_RISE        = YB_SIZE   ;   rows above its resting row it starts
+YB_DROP_TICKS       = 3         ;   ticks per 2-row drop step
+YB_WAIT_TUNE        = $FF       ; ybWait: roll when TUNE_BOSS ends
+YB_PHASE_FALL       = 0         ; ybPhase: intro, Nibble falling (locked)
+YB_PHASE_DROP       = 1         ;   the boulder dropping in
+YB_PHASE_RUN        = 2         ;   the run
+YB_PHASE_SPIN       = 3         ;   cage smashed, the boulder spins, blinks
+YB_PHASE_SMASHED    = 4         ;   boulder gone, pause
+YB_PHASE_SONG       = 5         ;   the title tune
+YB_PHASE_CHEER      = 6         ;   tune over, pause
+YB_PHASE_RUNOFF     = 7         ;   the friend cheering, running off
+YB_PHASE_DONE       = 8
+YB_SPIN_STEPS       = 16        ; spinning in place: frames (2 turns),
+YB_SPIN_TICKS       = 4         ;   ticks each, a bubble each
+YB_BLINK_STEPS      = 8         ; then hidden / shown in turn (4 blinks,
+YB_BLINK_TICKS      = 6         ;   ending hidden), ticks each
+YB_HOP_MIN          = 60        ; ticks between hops: MIN +
+YB_HOP_RANDOM       = $7F       ;   (random & RANDOM)
+YB_HOP_TICKS        = 3         ; ticks per hop step
+
+.assert YELLOW_BOULDER_WIDTH = 64, error, "ybTouch multiplies by 64; ybSpinStep wraps the frames"
+.assert YB_SPEED < MAX_VX, error, "the boulder must be slower than Nibble"
+.assert (YB_DROP_RISE & 1) = 0, error, "drop rows above the screen must be even"
+
+.proc   yellowBossEvents
+    cmp     #EVT_LEVEL_START
+    beq     start
+    cmp     #EVT_RESPAWN
+    bne     :+
+    jmp     place
+:
+    cmp     #EVT_REGION
+    beq     hole
+    cmp     #EVT_TUNE_END
+    beq     tuneEnd
+    cmp     #EVT_TIMER
+    bne     notTimer
+    cpx     #YB_TIMER
+    bne     :+
+    jmp     ybTick              ; tail call
+:
+    cpx     #YB_SCRIPT_TIMER
+    bne     notTimer
+    jmp     ybOutroStep         ; tail call
+notTimer:
+    jmp     defaultEventHandler ; tail call
+hole:
+    jmp     lockInput           ; tail call (fell in the hole)
+tuneEnd:
+    cpx     #TUNE_BOSS
+    bne     notBoss
+    lda     ybWait
+    cmp     #YB_WAIT_TUNE
+    bne     tuneDone
+    lda     #0                  ; intro tune over: roll, controls back
+    sta     ybWait
+    jmp     unlockInput         ; tail call
+tuneDone:
+    rts
+notBoss:
+    lda     ybPhase
+    cmp     #YB_PHASE_SONG
+    bne     default
+    lda     #YB_PHASE_CHEER     ; outro tune over: pause, then cheer
+    sta     ybPhase
+    bne     outroTimer          ; (always)
+start:
+    lda     #0
+    sta     ybMusicDone
+    lda     #FRIEND_TICKS
+    sta     ybFriendWait
+    ldx     #YB_FRIEND_X        ; the caged friend, hopping
+    ldy     #YB_FRIEND_Y
+    lda     #FRIEND_YELLOW_WORLD
+    jsr     addFriend
+    ldx     #0
+    ldy     #REGION_YELLOW_HOLE
+    jsr     setRegion
+    lda     #1                  ; every tick
+    ldx     #YB_TIMER
+    ldy     #0
+    jsr     startTimer
+    ldx     #YB_SPRITE
+    lda     #<yellowBoulder
+    sta     spriteArtLo,x
+    lda     #>yellowBoulder
+    sta     spriteArtHi,x
+    lda     #YELLOW_BOULDER_WIDTH
+    sta     spriteArtStride,x
+    lda     #YB_SIZE
+    sta     spriteW,x
+    sta     spriteH,x
+    lda     #0
+    sta     spriteSrcY,x
+    jmp     ybIntro             ; tail call
+place:
+    lda     ybPhase
+    cmp     #YB_PHASE_SPIN
+    bcs     done                ; (the outro: no more boulder)
+    lda     playerStartX        ; respawned at the start: the intro again
+    cmp     levelStartX
+    bne     :+
+    lda     playerStartY
+    cmp     levelStartY
+    bne     :+
+    jmp     ybIntro             ; tail call
+:
+    jmp     ybPlace             ; tail call (at a checkpoint)
+default:
+    jmp     defaultEventHandler ; tail call
+outroTimer:
+    lda     #YB_OUTRO_DELAY
+    ldx     #YB_SCRIPT_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+done:
+    rts
+.endproc
+
+; YB_SCRIPT_TIMER: the next outro step
+.proc   ybOutroStep
+    lda     ybPhase
+    cmp     #YB_PHASE_SMASHED
+    bne     :+
+    lda     #YB_PHASE_SONG      ; paused: the happy title tune
+    sta     ybPhase
+    lda     #TUNE_TITLE
+    jmp     playTune            ; tail call
+:
+    cmp     #YB_PHASE_CHEER
+    bne     done
+    lda     #YB_PHASE_RUNOFF    ; paused: cheer, run off
+    sta     ybPhase
+    ldx     #YB_FRIEND
+    lda     #FRIEND_CHEER
+    sta     friendState,x
+    lda     #0
+    sta     friendHopPos,x
+done:
+    rts
+.endproc
+
+; The boulder smashes into the cage: the cage gone, the friend stands on
+; the floor, the boulder spins in place (ybSpinStep)
+.proc   ybSmash
+    lda     spriteY+YB_SPRITE   ; its row, for the blinks
+    sta     ybSpinRow
+    lda     #0
+    sta     ybSpinCount
+    lda     #YB_SPIN_TICKS
+    sta     ybSpinTicks
+    lda     #SND_CRACK
+    jsr     playSound
+    jsr     lockInput           ; (already locked, in the hole)
+    lda     #YB_CAGE_X
+    sta     swapX
+    lda     #YB_CAGE_Y
+    sta     swapY
+    lda     #YB_CAGE_W
+    sta     swapW
+    lda     #YB_CAGE_H
+    sta     swapH
+    lda     #YB_CAGE_COLOR
+    ldx     levelBgColor
+    jsr     swapColorRect
+    ldx     #YB_FRIEND
+    lda     #FRIEND_STAND
+    sta     friendState,x
+    lda     #YB_FREE_Y
+    sta     actorY,x
+    sta     friendBaseY,x
+    lda     #YB_PHASE_SPIN
+    sta     ybPhase
+    rts
+.endproc
+
+; Every tick while YB_PHASE_SPIN: the next frame with a bubble
+; (YB_SPIN_STEPS), then blinks (YB_BLINK_STEPS, ending hidden); then
+; gone: pause, then the outro tune
+.proc   ybSpinStep
+    dec     ybSpinTicks
+    bne     done
+    inc     ybSpinCount
+    lda     ybSpinCount
+    cmp     #YB_SPIN_STEPS+1
+    bcs     blink
+    lda     #YB_SPIN_TICKS
+    sta     ybSpinTicks
+    lda     spriteSrcX+YB_SPRITE ; next frame (rolling right)
+    clc
+    adc     #YB_SIZE
+    and     #YELLOW_BOULDER_WIDTH-1
+    sta     spriteSrcX+YB_SPRITE
+    jmp     playBubble          ; tail call
+blink:
+    cmp     #YB_SPIN_STEPS+YB_BLINK_STEPS+1
+    bcs     gone
+    ldx     #YB_BLINK_TICKS
+    stx     ybSpinTicks
+    sec
+    sbc     #YB_SPIN_STEPS      ; 1, 2, ...: odd hidden, even shown
+    lsr
+    lda     #SPRITE_HIDDEN
+    bcs     :+
+    lda     ybSpinRow
+:
+    sta     spriteY+YB_SPRITE
+done:
+    rts
+gone:
+    lda     #SPRITE_HIDDEN
+    sta     spriteY+YB_SPRITE
+    lda     #YB_PHASE_SMASHED
+    sta     ybPhase
+    lda     #YB_OUTRO_DELAY
+    ldx     #YB_SCRIPT_TIMER
+    ldy     #0
+    jmp     startTimer          ; tail call
+.endproc
+
+; A friend step (every FRIEND_TICKS ticks): once the friend has run off,
+; the yellow world is beaten and the controls come back
+.proc   ybFriendStep
+    dec     ybFriendWait
+    bne     done
+    lda     #FRIEND_TICKS
+    sta     ybFriendWait
+    jsr     updateFriends
+    bne     done
+    lda     ybPhase
+    cmp     #YB_PHASE_RUNOFF
+    bne     done
+    lda     #YB_PHASE_DONE
+    sta     ybPhase
+    lda     bossesDefeated      ; beaten: the warp's yellow hole fills in
+    ora     #DEFEATED_YELLOW
+    sta     bossesDefeated
+    ldx     #YB_PLUG_X          ; his way out plugged
+    ldy     #YB_PLUG_Y
+    lda     #YB_ROCK_COLOR
+    jsr     setPixel
+    jmp     unlockInput         ; tail call
+done:
+    rts
+.endproc
+
+; Intro: lock until Nibble lands (ybTick), the boulder hidden
+.proc   ybIntro
+    jsr     lockInput
+    lda     #YB_PHASE_FALL
+    sta     ybPhase
+    lda     #SPRITE_HIDDEN
+    sta     spriteY+YB_SPRITE
+    rts
+.endproc
+
+; Nibble landed: the boulder appears YB_DROP_RISE rows above its resting
+; place at YB_DROP_X
+.proc   ybDropStart
+    lda     #YB_DROP_X
+    sta     ybDistHi
+    lda     #0
+    sta     ybDistTop
+    sta     ybDistLo
+    sta     ybHop
+    sta     ybHopStep
+    sta     ybDropRow
+    lda     #YB_HOP_MIN
+    sta     ybHopWait
+    jsr     ybPosition          ; column, frame, resting row
+    lda     spriteY+YB_SPRITE
+    clc
+    adc     #YB_DROP_RISE
+    sta     ybDropEnd           ; (rows counted from YB_DROP_RISE above 0)
+    lda     #<-YB_DROP_RISE
+    sta     spriteY+YB_SPRITE
+    lda     #YB_DROP_TICKS
+    sta     ybDropTicks
+    lda     #YB_PHASE_DROP
+    sta     ybPhase
+    rts
+.endproc
+
+; A drop step: 2 rows down; landed: thunk, the run. The first time
+; TUNE_BOSS plays and the controls stay locked until it ends, when the
+; boulder rolls; later the controls come back at once and it rolls after
+; YB_WAIT
+.proc   ybDropStep
+    dec     ybDropTicks
+    bne     done
+    lda     #YB_DROP_TICKS
+    sta     ybDropTicks
+    lda     ybDropRow
+    clc
+    adc     #2
+    sta     ybDropRow
+    cmp     ybDropEnd
+    bcs     landed
+    sec
+    sbc     #YB_DROP_RISE
+    sta     spriteY+YB_SPRITE
+done:
+    rts
+landed:
+    jsr     ybPosition          ; resting row
+    lda     #SND_BUMP
+    jsr     playSound
+    lda     #YB_PHASE_RUN
+    sta     ybPhase
+    bit     ybMusicDone
+    bmi     again
+    lda     #$80
+    sta     ybMusicDone
+    lda     #YB_WAIT_TUNE
+    sta     ybWait
+    lda     #TUNE_BOSS
+    jmp     playTune            ; tail call
+again:
+    lda     #YB_WAIT
+    sta     ybWait
+    jmp     unlockInput         ; tail call
+.endproc
+
+; The boulder YB_GAP columns behind Nibble, waiting YB_WAIT ticks
+.proc   ybPlace
+    lda     #YB_PHASE_RUN
+    sta     ybPhase
+    jsr     ybPlayerDist
+    sec
+    sbc     #YB_GAP
+    sta     ybDistHi
+    lda     #0
+    sbc     #0                  ; $FF if behind distance 0
+    sta     ybDistTop
+    lda     #0
+    sta     ybDistLo
+    sta     ybHopStep
+    sta     ybHop
+    lda     #YB_WAIT
+    sta     ybWait
+    lda     #YB_HOP_MIN
+    sta     ybHopWait
+    jmp     ybPosition          ; tail call
+.endproc
+
+; A = Nibble's distance: his column, + 128 if he's on lap 2 (below the
+; first lap's floor: row >= YB_TOP + 4 + column / 8)
+.proc   ybPlayerDist
+    lda     playerXHi
+    lsr
+    lsr
+    lsr
+    clc
+    adc     #YB_TOP+4
+    sta     ybTemp
+    lda     playerYHi
+    cmp     ybTemp
+    lda     playerXHi
+    bcc     done                ; lap 1
+    ora     #$80
+done:
+    rts
+.endproc
+
+; Sprite from the distance: column, frame, row (its bottom row on the
+; floor under its bottom left pixel, distance + 2, so it never sinks into
+; the step it's leaving), minus the hop
+.proc   ybPosition
+    ldx     #YB_SPRITE
+    lda     ybDistHi
+    and     #LEVEL_WIDTH-1
+    sta     spriteX,x
+    lda     ybDistHi            ; frame ((distance - YB_DROP_X) / 2) & 7,
+    sec                         ;   8 columns each (upright at YB_DROP_X)
+    sbc     #YB_DROP_X
+    and     #$0E
+    asl
+    asl
+    sta     spriteSrcX,x
+    lda     ybDistHi            ; (distance + 2) / 8, signed
+    clc
+    adc     #2
+    sta     ybTemp
+    lda     ybDistTop
+    adc     #0
+    ldy     #3
+shift:
+    cmp     #$80
+    ror
+    ror     ybTemp
+    dey
+    bne     shift
+    lda     ybTemp
+    clc
+    adc     #YB_TOP-YB_SIZE
+    sec
+    sbc     ybHop
+    sta     spriteY,x
+    rts
+.endproc
+
+; YB_TIMER, every tick: friend steps; the boulder waits, rolls, hops,
+; smashes into the cage; touches
+.proc   ybTick
+    lda     #1
+    ldx     #YB_TIMER
+    ldy     #0
+    jsr     startTimer
+    jsr     ybFriendStep
+    lda     ybPhase
+    cmp     #YB_PHASE_RUN
+    beq     run
+    cmp     #YB_PHASE_DROP
+    bne     :+
+    jmp     ybDropStep          ; tail call
+:
+    cmp     #YB_PHASE_SPIN
+    bne     :+
+    jmp     ybSpinStep          ; tail call
+:
+    cmp     #YB_PHASE_FALL
+    bne     notFall
+    bit     playerFlags
+    bpl     notFall             ; still falling
+    jmp     ybDropStart         ; tail call (landed)
+notFall:
+    rts
+run:
+    lda     ybWait
+    beq     roll
+    cmp     #YB_WAIT_TUNE
+    beq     :+                  ; until the intro tune ends
+    dec     ybWait
+:
+    jmp     ybTouch             ; tail call
+roll:
+    lda     ybDistLo
+    clc
+    adc     #YB_SPEED
+    sta     ybDistLo
+    lda     ybDistHi
+    adc     #0
+    sta     ybDistHi
+    lda     ybDistTop
+    adc     #0
+    sta     ybDistTop
+    bmi     hop                 ; still behind distance 0
+    bne     smash               ; (past 255)
+    lda     ybDistHi
+    cmp     #YB_CAGE_HIT
+    bcs     smash
+hop:
+    lda     ybHopStep
+    bne     hopping
+    dec     ybHopWait
+    bne     position
+    lda     ybDistTop           ; near the end: no new hops
+    bne     :+
+    lda     ybDistHi
+    cmp     #YB_NO_HOP
+    bcc     :+
+    inc     ybHopWait           ; (try again next tick)
+    bne     position
+:
+    lda     #1                  ; take off
+    sta     ybHopStep
+    bne     step                ; (always)
+hopping:
+    dec     ybHopTicks
+    bne     position
+    inc     ybHopStep
+step:
+    lda     #YB_HOP_TICKS
+    sta     ybHopTicks
+    ldy     ybHopStep
+    lda     ybHopRows-1,y
+    sta     ybHop
+    bne     position
+    lda     #0                  ; landed: thunk, wait for the next hop
+    sta     ybHopStep
+    jsr     random
+    and     #YB_HOP_RANDOM
+    clc
+    adc     #YB_HOP_MIN
+    sta     ybHopWait
+    lda     #SND_BUMP
+    jsr     playSound
+position:
+    jsr     ybPosition
+    jsr     ybPassed
+    jmp     ybTouch             ; tail call
+smash:
+    jmp     ybSmash             ; tail call
+.endproc
+
+; The boulder rolled past Nibble without touching him (its left edge
+; beyond his distance): he dies anyway
+.proc   ybPassed
+    bit     playerActive
+    bpl     done
+    lda     ybDistTop
+    bne     done                ; behind distance 0
+    jsr     ybPlayerDist
+    cmp     ybDistHi
+    bcs     done                ; not past him
+    lda     #DEATH_BOULDER
+    jmp     killPlayer          ; tail call
+done:
+    rts
+.endproc
+
+; Rows up for each hop step (YB_HOP_TICKS each); 0 = landed
+ybHopRows:      .byte   1, 2, 2, 3, 3, 3, 3, 2, 2, 1, 0
+
+; Kill Nibble if a pixel of the boulder's art (not transparent) covers his
+.proc   ybTouch
+    bit     playerActive
+    bpl     done
+    ldx     #YB_SPRITE
+    lda     playerXHi
+    sec
+    sbc     spriteX,x
+    and     #LEVEL_WIDTH-1
+    cmp     #YB_SIZE
+    bcs     done                ; not in its columns
+    sta     ybTemp
+    lda     playerYHi
+    sec
+    sbc     spriteY,x
+    cmp     #YB_SIZE
+    bcs     done                ; not in its rows
+    lsr                         ; byte row, carry = bottom pixel
+    tay
+    lda     #0
+    ror
+    sta     ybOdd
+    tya                         ; art byte: row * 64 + frame + column
+    asl
+    asl
+    asl
+    asl
+    asl
+    asl
+    clc
+    adc     spriteSrcX,x
+    adc     ybTemp
+    tay
+    lda     yellowBoulder,y
+    bit     ybOdd
+    bpl     :+
+    lsr
+    lsr
+    lsr
+    lsr
+:
+    and     #$0F
+    cmp     levelBgColor
+    beq     done
+    lda     #DEATH_BOULDER
+    jmp     killPlayer          ; tail call
+done:
+    rts
+.endproc
+
+;-----------------------------------------------------------------------------
 ; warpEvents
 ;
 ; Event handler for level_warp (pick a world). The first time it starts in
@@ -6549,11 +7244,12 @@ regionIndex:    .byte   0
 
 ; Region rectangles for setRegion, indexed by REGION_* (inclusive)
 REGION_TITLE    = 0             ; title: stop before the hole
-;                       title
-regionDefLeft:  .byte   72
-regionDefRight: .byte   75
-regionDefTop:   .byte   31
-regionDefBottom:.byte   34
+REGION_YELLOW_HOLE = 1          ; yellow boss: in the hole before the cage
+;                       title   yellow hole
+regionDefLeft:  .byte   72,     119
+regionDefRight: .byte   75,     119
+regionDefTop:   .byte   31,     43
+regionDefBottom:.byte   34,     45
 
 ; Art rectangles for copyRect, indexed by RECT_* (rectY and rectHeight in
 ; pixel rows, both even). The data and its position come from
@@ -6602,6 +7298,25 @@ bossPhase:      .byte   0       ; boss1: BOSS_PHASE_*
 bossPresses:    .byte   0       ; boss1: switch presses so far
 bossHurtSteps:  .byte   0       ; boss1: face changes left
 bossSrcX:       .byte   0       ; boss1: the copy he rises/sinks from
+ybDistLo:       .byte   0       ; yellowBossEvents: the boulder's distance
+ybDistHi:       .byte   0       ;   (left column, lap 2 = +128; 8.8 with a
+ybDistTop:      .byte   0       ;   sign byte: it can start behind 0)
+ybWait:         .byte   0       ;   ticks before it rolls
+ybHopWait:      .byte   0       ;   ticks to the next hop
+ybHopStep:      .byte   0       ;   hopping: ybHopRows entry + 1, 0 = not
+ybHopTicks:     .byte   0       ;   ticks to the next hop step
+ybHop:          .byte   0       ;   rows up
+ybTemp:         .byte   0
+ybOdd:          .byte   0
+ybPhase:        .byte   0       ;   YB_PHASE_*
+ybMusicDone:    .byte   0       ;   bit 7: the intro tune has played
+ybDropRow:      .byte   0       ;   drop: rows down from YB_DROP_RISE above 0
+ybDropEnd:      .byte   0       ;     the resting row, counted the same way
+ybDropTicks:    .byte   0
+ybSpinCount:    .byte   0       ;   spin / blink steps done
+ybSpinTicks:    .byte   0       ;   ticks to the next one
+ybSpinRow:      .byte   0       ;   the boulder's row (shown when blinking)
+ybFriendWait:   .byte   0       ;   ticks to the next friend step
 bluePhase:      .byte   0       ; blueBossEvents: BLUE_PHASE_*
 bluePillars:    .byte   0       ;   pillars left
 bluePillarTicks:.byte   0       ;   ticks the explosion still shows (0 = none)
@@ -6617,7 +7332,13 @@ spriteSrcX:     .res    SPRITE_COUNT    ;   art in the background (top left,
 spriteSrcY:     .res    SPRITE_COUNT    ;     row even)
 spriteW:        .res    SPRITE_COUNT    ;   columns
 spriteH:        .res    SPRITE_COUNT    ;   rows (even)
+spriteArtLo:    .res    SPRITE_COUNT    ;   own art (spriteArtHi = 0: in the
+spriteArtHi:    .res    SPRITE_COUNT    ;     background)
+spriteArtStride:.res    SPRITE_COUNT    ;   own art: bytes per byte row
 spriteIndex:    .byte   0       ; drawSprite working values
+spriteClip:     .byte   0       ;   columns cut off on the left
+spriteArtPage:  .byte   0       ;   spriteArtHi (0 = background)
+spriteStride:   .byte   0
 spriteCol:      .byte   0
 spriteCols:     .byte   0
 spriteRow:      .byte   0
@@ -6727,6 +7448,9 @@ titleIndex:     .byte   0
 .include "titleHole2.asm"
 .include "titleHole3.asm"
 
+; Yellow boss boulder: 8 frames of 8x8 side by side (generated, see build.bat)
+.include "yellowBoulder.asm"
+
 isSolidRow:     .byte   0       ; isSolid saves Y here
 pixelColor:     .byte   0       ; setPixel color (shifted for odd rows)
 pixelRow:       .byte   0       ; setPixel saves Y here
@@ -6791,20 +7515,21 @@ levelNext:
     .byte   LEVEL_PURPLE_2      ; purple_1
     .byte   LEVEL_GREEN_2       ; green_1
     .byte   LEVEL_GREEN_BOSS    ; green_2
-    .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
+    .byte   LEVEL_YELLOW_BOSS   ; yellow_1
     .byte   LEVEL_WARP          ; green_boss (bosses: back to the warp)
     .byte   LEVEL_BLUE_3        ; blue_2
     .byte   LEVEL_BLUE_BOSS     ; blue_3
     .byte   LEVEL_WARP          ; blue_boss
     .byte   LEVEL_WARP          ; purple_2 (no boss yet: hole stays open)
+    .byte   LEVEL_WARP          ; yellow_boss
 .assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss       11 level_purple_2
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss       11 level_purple_2        12 level_yellow_boss
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler,    yellowBossEvents
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler,    yellowBossEvents
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"

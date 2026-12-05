@@ -34,7 +34,8 @@ planned, so the player must not follow the friend out.
   `python3 ..\scripts\packLevels.py levels.bin > levelsPacked.asm`
   (through `cmd /c`).
 - Single system file: the disk gets only `HBH.SYSTEM` (and BASIC.SYSTEM).
-  The empty `DATA` directory comes from `template_prodos.dsk`.
+  `template_prodos.dsk` holds only PRODOS (its old empty `DATA`
+  directory was removed).
 - Run conversions through `cmd /c` with `>`: PowerShell's `>` writes a BOM
   that breaks ca65.
 - cl65's `-I` is for C only; assembler includes need `--asm-include-dir`.
@@ -168,6 +169,7 @@ planned, so the player must not follow the friend out.
 | `EVT_TUNE_END` 8 | `TUNE_*` | | nothing (posted after the last note + gap) |
 | `EVT_REGION` 9 | region slot | | nothing (player entered it; once until they leave) |
 | `EVT_CAMERA_DONE` 10 | `CAMERA_PAN` / `CAMERA_RETURN` | | nothing (pan arrived / back on the player) |
+| `EVT_RESPAWN` 11 | | | nothing (posted by `respawnPlayer`: after the death freeze, or Return) |
 
 - Timers: `startTimer` (X = 0..4, `TIMER_COUNT` = 5, A/Y = 16-bit ticks, 0 stops),
   `updateTimers` posts `EVT_TIMER` at 0.
@@ -219,10 +221,14 @@ planned, so the player must not follow the friend out.
 - **Sprites:** `spriteX/Y/SrcX/SrcY/W/H` (`SPRITE_COUNT` = 2,
   `SPRITE_HIDDEN` = $FF in `spriteY`), drawn by `drawSprites` after the
   actors: the W×H art at (SrcX, SrcY) in `background` (source row and
-  height even), any destination row (odd rows shift the nibbles:
-  `spriteOddTop/Bottom`), `levelBgColor` pixels transparent. Screen only
-  (not solid; handlers check touches). Cut at the right and bottom edges;
-  a sprite whose left edge is off screen isn't drawn. ~45 cycles/byte
+  height even), or in art of its own if `spriteArtHi` ≠ 0
+  (`spriteArtLo/Hi`, `spriteArtStride` bytes per byte row: `--rect`
+  output; `startLevel` sets `spriteArtHi` = 0), any destination row (odd
+  rows shift the nibbles: `spriteOddTop/Bottom`), `levelBgColor` pixels
+  transparent. Screen only (not solid; handlers check touches). Cut at
+  every edge (left clipping added for the yellow boss's boulder); only
+  `spriteY` = $FF is hidden, so a sprite may start above the screen at
+  an even negative row ($F8..$FE; an odd one would draw wrong). ~45 cycles/byte
   (4×4: ~600 cycles, ~1000 on an odd row). `startLevel` hides them.
   Verified in the emulator (odd row, transparency).
 - **Title scene** (`titleEvents`, timers 1 friends / 2 script, region
@@ -255,7 +261,8 @@ planned, so the player must not follow the friend out.
 
 - **Friend colors per world** (`FRIEND_*_WORLD`, used by the title, warp
   and boss tables; need not match the world): green = aqua $E, blue =
-  orange $9, purple = pink $B, yellow = yellow $D. Title/warp order
+  orange $9, purple = pink $B, yellow = light blue $7 (was yellow: the yellow boss's
+  checkpoint and sparkles are yellow). Title/warp order
   left to right: green, blue, purple, yellow world.
 - **Warp scene** (`warpEvents`, timer 1): only the first time level_warp
   starts in a game (`warpVisited` bit 7), the 4 friends (title colors and
@@ -270,8 +277,9 @@ planned, so the player must not follow the friend out.
   `lineOffset` table, so they fill its padding; one entry per level, asserted):
   the level `advanceLevel` goes to (falling off by default, the Space
   cheat). green_1 → green_2 → green_boss; blue_1 → blue_2 → blue_3 →
-  blue_boss; bosses → warp; purple_1, yellow_1 → warp for now (no bosses yet, so their holes
-  stay open: only bosses set `bossesDefeated`).
+  blue_boss; purple_1 → purple_2; yellow_1 → yellow_boss; bosses → warp;
+  purple_2 → warp for now (no boss yet, so its hole stays open: only
+  bosses set `bossesDefeated`; the yellow boss doesn't set it yet either).
 - **Ghosts** (`ghostEvents`, the handler of level_blue_2 and
   level_blue_3): timed color swaps, one row per switch in the shared
   `ghost*` tables (`ghostLevel` = levelId, `ghostSwitchX` = the switch's
@@ -363,11 +371,12 @@ planned, so the player must not follow the friend out.
   emulator against levels.bin) → reset queue/timers, pick handler →
   `initObjects` → player start → `playerInit` → post
   `EVT_LEVEL_START`.
-- Order (= ids 0–10): 0 `level0` (title page), 1 `level_warp` (pick a
+- Order (= ids 0–12): 0 `level0` (title page), 1 `level_warp` (pick a
   world), 2 `level_blue_1`, 3 `level_purple_1`, 4 `level_green_1`,
   5 `level_green_2`, 6 `level_yellow_1`, 7 `level_green_boss`,
-  8 `level_blue_2`, 9 `level_blue_3`, 10 `level_blue_boss` (appended;
-  play order comes from `levelNext`). Procs are
+  8 `level_blue_2`, 9 `level_blue_3`, 10 `level_blue_boss`,
+  11 `level_purple_2` (the author's, in progress), 12
+  `level_yellow_boss` (appended; play order comes from `levelNext`). Procs are
   `level0Data`, `levelWarpData`, `levelBlue1Data`, … Worlds: each has a
   friend whose color matches the world, 2–4 levels + a boss (planned).
   The boss level's dark green spike color is intentional.
@@ -463,6 +472,56 @@ planned, so the player must not follow the friend out.
   3 presses (one during the cooldown ignored), outro to the end; rows
   42–47 unchanged except the exit, no medium blue left, the sink area
   empty.
+- **level_yellow_boss** (id 12, `yellowBossEvents`; the boulder run, the
+  author's idea; builds, run in a 6502 emulator, untested in AppleWin).
+  Art: Claude's spiral slope, then the author's bumps, specks, cage,
+  checkpoint and the friend's way out: one corridor down a row every 8
+  columns on average, twice round the 128 columns (lap 2 under lap 1),
+  gray rock with yellow sparkles (author's choice: the world's color as
+  detail, like green's brown walls; was yellow rock with orange specks),
+  black background, start (13,1), checkpoint at
+  column 0 (row 28: the start of lap 2, halfway). Distance = column (+128
+  on lap 2: row ≥ 17 + column/8); formula floor = `YB_TOP` 13 +
+  distance/8. The boulder: sprite 0 with its own art (`yellowBoulder`,
+  from `images\yellow_boss_sprite.png`: 8 frames of 8×8 side by side,
+  black transparent; frame = ((distance − `YB_DROP_X`)/2) & 7, so frame
+  0, upright, is at column 2; the author's PNG had another emulator's
+  palette, swapped for the project's, indices unchanged), row from the
+  distance (bottom on the formula floor under distance+2; drawn over
+  bumps), `YB_SPEED` $29 (Nibble's `MAX_VX` $2B), random hops
+  (`ybHopRows`, up to 3 rows, `SND_BUMP` landing; none from `YB_NO_HOP`
+  232). Touching its art = `DEATH_BOULDER` (`ybTouch`), and so does its
+  left edge passing Nibble's distance (`ybPassed`; author's request: a
+  dip or a hop let it by and he could walk the rest; the final hole is
+  past where it stops). Intro (level start, and a respawn at the start):
+  locked while Nibble falls; once he lands the boulder drops in at
+  column 2 from 8 rows above its resting row (2 rows every 3 ticks,
+  from above the screen), thunk; the first time `TUNE_BOSS` plays and
+  the controls stay locked until it ends, then they come back and it
+  rolls (`ybWait` = `YB_WAIT_TUNE`; author's request); a respawn at the
+  start: controls back at once, it rolls after `YB_WAIT` 60. A checkpoint respawn
+  (`EVT_RESPAWN`) puts it `YB_GAP` 16 columns behind him, rolling after
+  `YB_WAIT`. Timers: 0 tune, 1 every tick (`ybTick`: boulder, friend
+  steps), 2 outro (`ybPhase`: FALL, DROP, RUN, SPIN, SMASHED, SONG, CHEER,
+  RUNOFF, DONE).
+  End: the yellow world's friend (light blue) hops in the cage (medium blue $6, like the other bosses; columns
+  120–126, rows 36–41, standing row 40); the cage's left wall stops
+  Nibble over the 1-wide hole at column 119 (rows 43–44), which drops
+  into a tunnel (row 45) leading left and off the bottom at columns
+  107–109. `REGION_YELLOW_HOLE` (119, 43–45) locks the controls; at
+  `YB_CAGE_HIT` 242 the boulder smashes into it (`SND_CRACK`), the cage
+  → background (`swapColorRect`), the friend stands on row 41; the
+  boulder spins in place (`ybSpinStep`: 16 frames, 4 ticks each, a
+  `playBubble` each; author's request), blinks 4 times (6 ticks each
+  way) and is gone, 60 ticks,
+  `TUNE_TITLE`, its end + 60, cheer, run off (row 41 past column 127 into
+  the author's passage, columns 0–15, and its shaft at 15),
+  `DEFEATED_YELLOW`, (0,41) plugged gray (`YB_ROCK_COLOR`) (the player must not follow
+  the friend), unlock; Nibble walks the tunnel and falls off → warp.
+  Emulator run: intro (locked fall, drop rows −8…4 then 5, frame 0,
+  tune, roll at its end), idle death, start respawn (intro, no tune),
+  checkpoint respawn (boulder at 112 for Nibble at 128), passing kills,
+  the ending through to the warp with the yellow bit set and the plug.
 - **Purple boss plan** (discussed, not built; purple = the moving
   platform world): a skull whose jaws slowly close as he bites; Nibble
   crosses the mouth over the teeth before they close (author's idea).

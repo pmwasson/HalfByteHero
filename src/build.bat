@@ -16,12 +16,16 @@ python3 ..\scripts\imageConvert.py --level --id 8 ..\images\level_blue_2.png lev
 python3 ..\scripts\imageConvert.py --level --id 9 ..\images\level_blue_3.png level_blue_3.png >  ..\build\level_blue_3.asm  || exit
 python3 ..\scripts\imageConvert.py --level --id 10 ..\images\level_blue_boss.png level_blue_boss.png >  ..\build\level_blue_boss.asm  || exit
 python3 ..\scripts\imageConvert.py --level --id 11 ..\images\level_purple_2.png level_purple_2.png >  ..\build\level_purple_2.asm  || exit
+python3 ..\scripts\imageConvert.py --level --id 12 ..\images\level_yellow_boss.png level_yellow_boss.png >  ..\build\level_yellow_boss.asm  || exit
 
 :: Title animation frames (copies of level0 with the hole opening): --rect X Y W H
 :: grabs the part that changed from the frame before (Y and H even) for copyRect
 python3 ..\scripts\imageConvert.py --rect 75 26 21 22 --label titleHole1 ..\images\level0_hole1.png >  ..\build\titleHole1.asm  || exit
 python3 ..\scripts\imageConvert.py --rect 73 20 26 28 --label titleHole2 ..\images\level0_hole2.png >  ..\build\titleHole2.asm  || exit
 python3 ..\scripts\imageConvert.py --rect 73 20 26 28 --label titleHole3 ..\images\level0_hole3.png >  ..\build\titleHole3.asm  || exit
+
+:: Yellow boss boulder: 8 frames of 8x8 side by side (drawn as a sprite)
+python3 ..\scripts\imageConvert.py --rect 0 0 64 8 --label yellowBoulder ..\images\yellow_boss_sprite.png >  ..\build\yellowBoulder.asm  || exit
 
 ::---------------------------------------------------------------------------
 :: Compile code

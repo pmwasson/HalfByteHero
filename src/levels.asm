@@ -68,6 +68,10 @@
 .include "level_purple_2.asm"
 .endproc
 
+.proc levelYellowBossData       ; the boulder run
+.include "level_yellow_boss.asm"
+.endproc
+
 levelsEnd:
 
 ; Check each level's size and that it sits at its LEVEL_* number
@@ -88,5 +92,6 @@ levelsEnd:
     Level   levelBlue3Data,     LEVEL_BLUE_3
     Level   levelBlueBossData,  LEVEL_BLUE_BOSS
     Level   levelPurple2Data,   LEVEL_PURPLE_2
+    Level   levelYellowBossData, LEVEL_YELLOW_BOSS
 
 .assert levelsEnd - level0Data::levelData = LEVEL_COUNT * LEVEL_SIZE, error, "a level is missing a Level line or LEVEL_* entry"
