@@ -87,7 +87,8 @@ planned, so the player must not follow the friend out.
   Screen column = `playerXHi − scrollOffset`; that is `PLAYER_SCREEN_X`
   (20) unless the level is locked. Not drawn if off screen.
   `playerMinX` (0 = none): `playerMoveX` treats moving left of that
-  column as a wall (a boss: blue_boss sets 24); `startLevel` clears it.
+  column as a wall (no level uses it now: blue_boss's limit was
+  removed); `startLevel` clears it.
 - **Scrolling:** `scrollOffset = playerXHi − 20`, or the fixed
   `levelScroll` column on a locked level (`followColumn`). Camera pans
   for handlers: `panCamera` (A = left column) slides one column every
@@ -424,10 +425,11 @@ planned, so the player must not follow the friend out.
   `bluePushPlayer`: Nibble standing on row 31 at column ≤ 25 is pushed a
   column right if open, so from 25 into the lava), else a throw (arm-up
   frame for `BLUE_ARM_TICKS` 60, then the straight frame + a boulder,
-  `SND_PEW`). `playerMinX` = `BLUE_LEFT_LIMIT` 22 (author's request: 2
-  more than his edge; under his right arm, rows 22–25, beside his right
-  foot at 21; a held jump peaks at row 26, so he can't come down on
-  Nibble) until he has sunk.
+  `SND_PEW`). Nibble may climb on him (author's request; the old
+  `BLUE_LEFT_LIMIT` 22 was removed): after every frame `blueBossDraw`
+  checks whether it was drawn over Nibble and lifts him 1 or 2 rows (he
+  rides a hop up, falls when it lands), else `DEATH_CRUSH` (under a
+  foot landing from a hop: author's choice).
   Boulders (`throwBoulder`, `moveBoulders`, `boulderTouch`; timer 4,
   every tick): start at (1,16), a column right every `BOULDER_STEP` 3
   ticks, rows by an 8.8 slope = (player row − 18) × 256 / (player
@@ -447,7 +449,7 @@ planned, so the player must not follow the friend out.
   script, hide the boulders (Nibble falling down the crumbling ledges
   lands on the floor block), the friend stands. After the blank: sink (18 steps of
   `shiftAreaDown` on columns 1–25, rows 6–41, `playBubble`, 6 ticks
-  each; rows 6–7 in case he's mid hop), `playerMinX` = 0, medium blue
+  each; rows 6–7 in case he's mid hop), medium blue
   gone (`blueSwap` tables: the cage, columns 31–39 × rows 35–39, incl.
   the way out along row 39 → black; exit → black),
   `SND_SWITCH`, 60 ticks, `TUNE_TITLE`, its end + 60, the friend cheers

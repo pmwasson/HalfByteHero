@@ -5024,7 +5024,8 @@ timer:
 ;     2 (2 rows a step) onto the bricks with a thunk that bumps Nibble a
 ;     column right (like his hops later); BLUE_SONG_DELAY, TUNE_BOSS; its
 ;     end unlocks. His friend hops in the cage all along.
-;   Fight: Nibble can't go left of BLUE_LEFT_LIMIT (playerMinX). The boss
+;   Fight: Nibble may climb on the boss (blueBossDraw lifts him with a
+;     hop, and crushes him under a landing foot). The boss
 ;     waits a random time, then either throws (arm up with the rock for
 ;     BLUE_ARM_TICKS, then the rock flies as a boulder sprite aimed at
 ;     Nibble: throwBoulder) or hops 2 rows up and back down with a thunk
@@ -5074,9 +5075,6 @@ BLUE_ARM_SRC_X      = 41        ; arm up, rock in hand
 BLUE_STRAIGHT_SRC_X = 79        ; straight arms
 BLUE_BOSS_TOP       = 8         ; his top row standing (and in the copies)
 BLUE_BOSS_H         = 26        ; 24 rows + 2 blank ones (erase)
-BLUE_LEFT_LIMIT     = 22        ; leftmost column for Nibble while he's
-                                ;   alive (under his right arm, beside
-                                ;   his right foot at 21)
 BLUE_BRICK_ROW      = 31        ; standing on the bricks...
 BLUE_BRICK_RIGHT    = 25        ;   up to this column: pushed by a hop
 
@@ -5161,8 +5159,6 @@ ghosts:
 ; the switch's ghost
 .proc   blueStart
     jsr     lockInput
-    lda     #BLUE_LEFT_LIMIT
-    sta     playerMinX
     lda     #3
     sta     bluePillars
     lda     #0
@@ -5204,7 +5200,30 @@ ghosts:
     sta     areaW
     lda     #BLUE_BOSS_H
     sta     areaH
-    jmp     copyArea            ; tail call
+    jsr     copyArea
+    ; Nibble may stand on him: if the new frame is drawn over him, lift
+    ; him 1 or 2 rows (he rides a hop up, falls when it lands), else he's
+    ; crushed (under a foot landing from a hop, or a lowering arm). The
+    ; art's top is row 6, so a lift never leaves the screen
+    bit     playerActive
+    bpl     done
+    ldx     playerXHi
+    ldy     playerYHi
+    jsr     isSolid             ; (keeps X and Y)
+    bcc     done                ; not in the way
+    dey
+    jsr     isSolid
+    bcc     lift
+    dey
+    jsr     isSolid
+    bcs     crush
+lift:
+    sty     playerYHi
+done:
+    rts
+crush:
+    lda     #DEATH_CRUSH
+    jmp     killPlayer          ; tail call
 .endproc
 
 ; The boss standing, straight arms (erasing the 2 rows above him)
@@ -5537,8 +5556,6 @@ bluePillarX:    .byte   3, 12, 20       ; left columns, left to right
     lda     #BLUE_SINK_TICKS
     jmp     blueScriptTimer     ; tail call
 sunk:
-    lda     #0                  ; no more limit
-    sta     playerMinX
     ldx     #0                  ; all the medium blue
 :
     stx     blueSwapIndex
@@ -6771,7 +6788,7 @@ levelNext:
     .byte   LEVEL_WARP          ; title
     .byte   LEVEL_BLUE_1        ; warp
     .byte   LEVEL_BLUE_2        ; blue_1
-    .byte   LEVEL_WARP          ; purple_1 (no boss yet: hole stays open)
+    .byte   LEVEL_PURPLE_2      ; purple_1
     .byte   LEVEL_GREEN_2       ; green_1
     .byte   LEVEL_GREEN_BOSS    ; green_2
     .byte   LEVEL_WARP          ; yellow_1 (no boss yet: hole stays open)
@@ -6779,14 +6796,15 @@ levelNext:
     .byte   LEVEL_BLUE_3        ; blue_2
     .byte   LEVEL_BLUE_BOSS     ; blue_3
     .byte   LEVEL_WARP          ; blue_boss
+    .byte   LEVEL_WARP          ; purple_2 (no boss yet: hole stays open)
 .assert * - levelNext = LEVEL_COUNT, error, "levelNext needs an entry per level"
 
 ; Event handler of each level, indexed by levelId (the --id given to
 ; imageConvert.py in build.bat). Ids without an entry get
 ; defaultEventHandler. Keep the two tables in step
-;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss
-levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents
-levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents
+;                       id: 0 level0 (title)    1 level_warp            2 level_blue_1          3 level_purple_1        4 level_green_1         5 level_green_2         6 level_yellow_1        7 level_green_boss      8 level_blue_2          9 level_blue_3          10 level_blue_boss       11 level_purple_2
+levelHandlerLo: .lobytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler
+levelHandlerHi: .hibytes    titleEvents,            warpEvents,             defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    defaultEventHandler,    boss1Events,            ghostEvents,            ghostEvents,            blueBossEvents,         defaultEventHandler
 levelHandlerEnd:
 LEVEL_ID_COUNT = levelHandlerHi - levelHandlerLo
 .assert levelHandlerEnd - levelHandlerHi = LEVEL_ID_COUNT, error, "levelHandlerLo/Hi differ in length"
