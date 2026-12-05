@@ -5328,7 +5328,8 @@ BLUE_DROP_STEPS     = 4
 BLUE_SONG_DELAY     = 30        ; ticks from the thunk to TUNE_BOSS
 BLUE_IDLE_MIN       = 40        ; ticks between actions: MIN +
 BLUE_IDLE_RANDOM    = $3F       ;   (random & RANDOM)
-BLUE_HOP_CHANCE     = 3         ; hops if (random & CHANCE) = 0 (1 in 4)
+BLUE_THROW_IDLE_MIN = 80        ; after a throw: MIN + (random & BLUE_IDLE_RANDOM)
+BLUE_HOP_CHANCE     = 1         ; hops if (random & CHANCE) = 0 (1 in 2)
 BLUE_ARM_TICKS      = 60        ; holding the rock up (1 s)
 BLUE_HOP_TICKS      = 10        ; up in a hop
 
@@ -5478,14 +5479,26 @@ crush:
     jmp     blueBossDraw        ; tail call
 .endproc
 
-; Back to BLUE_PHASE_IDLE for a random time
+; Back to BLUE_PHASE_IDLE for a random time (blueThrowIdle: longer, after
+; a throw)
 .proc   blueIdle
+    lda     #BLUE_IDLE_MIN
+    bne     blueIdleFrom        ; (always)
+.endproc
+
+.proc   blueThrowIdle
+    lda     #BLUE_THROW_IDLE_MIN
+    ; fall through
+.endproc
+
+.proc   blueIdleFrom
+    sta     blueIdleMin
     lda     #BLUE_PHASE_IDLE
     sta     bluePhase
     jsr     random
     and     #BLUE_IDLE_RANDOM
     clc
-    adc     #BLUE_IDLE_MIN
+    adc     blueIdleMin
     jmp     blueScriptTimer     ; tail call
 .endproc
 
@@ -5576,7 +5589,7 @@ notIdle:
     jsr     throwBoulder        ; ...as a boulder
     lda     #SND_PEW
     jsr     playSound
-    jmp     blueIdle            ; tail call
+    jmp     blueThrowIdle       ; tail call
 
 notThrow:
     cmp     #BLUE_PHASE_HOP
@@ -5721,7 +5734,8 @@ pass:
 ; Blow up a pillar: the ones left take the next one's (more damaged)
 ; art, the rightmost one left shows the explosion (blueTick erases it).
 ; The last one starts the outro: controls locked, script stopped,
-; boulders gone, the friend stands
+; boulders gone, the friend stands, the switch's cooldown stopped, the
+; crumbling ledges removed
 .proc   bluePillarHit
     dec     bluePillars
     ldx     #0
@@ -5761,6 +5775,12 @@ explode:
     sta     actorY,x
     lda     #BLUE_PHASE_OUTRO
     sta     bluePhase
+    lda     #0                  ; a quiet outro: the switch's cooldown
+    tay                         ;   stops (no clinks; it stays gray)
+    ldx     #GHOST_TIMER
+    jsr     startTimer
+    lda     #OBJ_LEDGE          ; and the crumbling ledges go (Nibble
+    jmp     removeObjects       ;   falls to the floor block); tail call
 done:
     rts
 .endproc
@@ -7645,6 +7665,7 @@ platPixels:     .byte   0       ; pixels left to draw (drawObjRow)
 platColor:      .byte   0       ; color being drawn (drawObjRow)
 geyserTemp:     .byte   0       ; updateGeyser / geyserInit working values
 geyserTop:      .byte   0
+blueIdleMin:    .byte   0       ; blueIdleFrom: shortest idle
 platMask:       .byte   0       ; nibble to keep (drawObjRow)
 platLead:       .byte   0       ; column being drawn (moveHPlat)
 platTrail:      .byte   0       ; column being erased (moveHPlat)

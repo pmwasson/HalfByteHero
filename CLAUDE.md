@@ -430,7 +430,9 @@ planned, so the player must not follow the friend out.
   Nibble from 24 to 25 (`bluePushPlayer`, introducing what his hops do;
   author's request), `BLUE_SONG_DELAY` 30, `TUNE_BOSS`; its
   `EVT_TUNE_END` unlocks (like green). Fight:
-  idle `BLUE_IDLE_MIN` 40 + (`random` & $3F) ticks, then 1 in 4 a hop
+  idle `BLUE_IDLE_MIN` 40 + (`random` & $3F) ticks (`BLUE_THROW_IDLE_MIN`
+  80 + that after a throw; author's request), then 1 in 2 a hop
+  (`BLUE_HOP_CHANCE` 1; was 1 in 4)
   (`SND_JUMP`, 2 rows up for `BLUE_HOP_TICKS` 10, down with a thunk;
   `bluePushPlayer`: Nibble standing on row 31 at column ≤ 25 is pushed a
   column right if open, so from 25 into the lava), else a throw (arm-up
@@ -456,7 +458,9 @@ planned, so the player must not follow the friend out.
   (right to left), the explosion goes on the rightmost
   (`SND_CRUMBLE`), `BLUE_EXPLODE_TICKS` 20 later the blank (`blueTick`).
   Last pillar (author worried about dying in the outro): lock, stop the
-  script, hide the boulders (Nibble falling down the crumbling ledges
+  script, stop the switch's cooldown timer and remove the crumbling
+  ledges (a quiet outro: their cracks, crumbles and the clinks were
+  noise; author's request), hide the boulders (Nibble falling down the crumbling ledges
   lands on the floor block), the friend stands. After the blank: sink (18 steps of
   `shiftAreaDown` on columns 1–25, rows 6–41, `playBubble`, 6 ticks
   each; rows 6–7 in case he's mid hop), medium blue
@@ -465,9 +469,7 @@ planned, so the player must not follow the friend out.
   `SND_SWITCH`, 60 ticks, `TUNE_TITLE`, its end + 60, the friend cheers
   and runs off through (39,39), which is then plugged dark blue,
   `DEFEATED_BLUE`, unlock. Falling off at column 1 ends the level.
-  Emulator-tested with this art: Nibble ends the outro safe at (36,30). The
-  switch's 8 s cooldown can outlast the outro (the ledge is still medium
-  blue for a moment after the unlock). Friend steps run from timer 4 (a counter),
+  Emulator-tested with this art: Nibble ends the outro safe at (36,30). Friend steps run from timer 4 (a counter),
   so timers are 0 tune, 1 ghost, 2 script, 4 every tick (3 free; fewer
   events per tick). Emulator test: intro, fight (hops, throws, deaths),
   3 presses (one during the cooldown ignored), outro to the end; rows
@@ -860,6 +862,12 @@ enables:
   art fix = thicker or irregular walls, background detail.
 - Green boss hurt face: `BOSS_HURT_FLASH` (hold vs flash) is temporary;
   once the author decides, remove the other option and the flag.
+- Yellow boss frames run ~87% busy (the 8×8 own-art boulder costs ~3,800
+  cycles on an odd row), so its sounds are gated shorter each frame and
+  sound lower/rougher than the other bosses (67–70%). Author's call: keep
+  it (no dropped frames; a rough boulder run fits). If it ever drops
+  frames: an odd-row shifted copy of the art plus a per-byte mask table
+  (~800 cycles).
 - Not done / offered: seed `random` from the first input; migrate
   `images/test.png` (not in the build).
 - Declined by the author: per-platform speeds; joystick/keyboard mode keys.
